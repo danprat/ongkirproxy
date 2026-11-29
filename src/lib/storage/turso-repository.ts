@@ -23,6 +23,8 @@ import type {
   RequestLog,
   RotationStrategy,
   VendorApiKey,
+  Village,
+  VillageSearchMatch,
 } from "../types/domain";
 import type {
   CachedRoutePayload,
@@ -139,6 +141,24 @@ const SCHEMA_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS district_postal_codes_district_code_idx
     ON district_postal_codes (district_code)`,
+  `CREATE TABLE IF NOT EXISTS villages (
+    code TEXT PRIMARY KEY,
+    district_code TEXT NOT NULL REFERENCES districts(code) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    postal_code TEXT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS villages_district_code_idx
+    ON villages (district_code)`,
+  `CREATE VIRTUAL TABLE IF NOT EXISTS villages_fts USING fts5(
+    code UNINDEXED,
+    district_code UNINDEXED,
+    name,
+    district_name,
+    regency_name,
+    province_name,
+    postal_code,
+    tokenize='unicode61'
+  )`,
   `CREATE TABLE IF NOT EXISTS location_vendor_mappings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     district_code TEXT NOT NULL REFERENCES districts(code) ON DELETE CASCADE,
@@ -755,6 +775,160 @@ export class TursoRepository implements Repository {
     await this.upsertLocationsBatchInternal(data);
   }
 
+  async upsertFullIndonesiaBulk(data: {
+    provinces: Province[];
+    regencies: Regency[];
+    districts: District[];
+    villages: Village[];
+  }): Promise<void> {
+    await this.ensureInitialized();
+
+    const executeMultiRow = async <T>(
+      items: T[],
+      colsPerRow: number,
+      sqlHead: string,
+      sqlTail: string,
+      mapArgs: (item: T) => Array<string | number | null>,
+      label: string
+    ) => {
+      if (items.length === 0) return;
+      const rowsPerStmt = Math.max(1, Math.floor(450 / colsPerRow));
+      const placeholders = `(${new Array(colsPerRow).fill("?").join(",")})`;
+      const stmts: InStatement[] = [];
+      for (let i = 0; i < items.length; i += rowsPerStmt) {
+        const slice = items.slice(i, i + rowsPerStmt);
+        const args: Array<string | number | null> = [];
+        for (const item of slice) {
+          args.push(...mapArgs(item));
+        }
+        stmts.push({
+          sql: `${sqlHead} ${slice.map(() => placeholders).join(",")} ${sqlTail}`,
+          args,
+        });
+      }
+      for (let i = 0; i < stmts.length; i += 25) {
+        await this.client.batch(stmts.slice(i, i + 25), "write");
+        if ((i / 25) % 10 === 9 || i + 25 >= stmts.length) {
+          console.log(
+            `[seed] ${label}: ${Math.min(i + 25, stmts.length)}/${stmts.length} batches synced`
+          );
+        }
+      }
+    };
+
+    await executeMultiRow(
+      data.provinces,
+      2,
+      "INSERT INTO provinces (code, name) VALUES",
+      "ON CONFLICT(code) DO UPDATE SET name = excluded.name",
+      (p) => [p.code, p.name],
+      "provinces"
+    );
+
+    await executeMultiRow(
+      data.regencies,
+      4,
+      "INSERT INTO regencies (code, province_code, name, type) VALUES",
+      "ON CONFLICT(code) DO UPDATE SET province_code = excluded.province_code, name = excluded.name, type = excluded.type",
+      (r) => [r.code, r.province_code, r.name, r.type],
+      "regencies"
+    );
+
+    await executeMultiRow(
+      data.districts,
+      10,
+      "INSERT INTO districts (code, regency_code, province_code, name, regency_name, province_name, postal_codes_json, latitude, longitude, search_text) VALUES",
+      `ON CONFLICT(code) DO UPDATE SET
+        regency_code = excluded.regency_code,
+        province_code = excluded.province_code,
+        name = excluded.name,
+        regency_name = excluded.regency_name,
+        province_name = excluded.province_name,
+        postal_codes_json = excluded.postal_codes_json,
+        latitude = excluded.latitude,
+        longitude = excluded.longitude,
+        search_text = excluded.search_text`,
+      (d) => [
+        d.code,
+        d.regency_code,
+        d.province_code,
+        d.name,
+        d.regency_name,
+        d.province_name,
+        JSON.stringify(d.postal_codes),
+        d.latitude,
+        d.longitude,
+        d.search_text,
+      ],
+      "districts"
+    );
+
+    await this.client.batch(
+      [
+        "DELETE FROM districts_fts",
+        "DELETE FROM district_postal_codes",
+        "DELETE FROM villages_fts",
+      ],
+      "write"
+    );
+
+    await executeMultiRow(
+      data.districts,
+      5,
+      "INSERT INTO districts_fts (code, name, regency_name, province_name, postal_codes) VALUES",
+      "",
+      (d) => [
+        d.code,
+        d.name,
+        d.regency_name,
+        d.province_name,
+        d.postal_codes.join(" "),
+      ],
+      "districts_fts"
+    );
+
+    const postalPairs: Array<{ pc: string; code: string }> = [];
+    for (const d of data.districts) {
+      for (const pc of d.postal_codes) {
+        postalPairs.push({ pc, code: d.code });
+      }
+    }
+    await executeMultiRow(
+      postalPairs,
+      2,
+      "INSERT OR IGNORE INTO district_postal_codes (postal_code, district_code) VALUES",
+      "",
+      (pair) => [pair.pc, pair.code],
+      "district_postal_codes"
+    );
+
+    await executeMultiRow(
+      data.villages,
+      4,
+      "INSERT INTO villages (code, district_code, name, postal_code) VALUES",
+      "ON CONFLICT(code) DO UPDATE SET district_code = excluded.district_code, name = excluded.name, postal_code = excluded.postal_code",
+      (v) => [v.code, v.district_code, v.name, v.postal_code],
+      "villages"
+    );
+
+    await executeMultiRow(
+      data.villages,
+      7,
+      "INSERT INTO villages_fts (code, district_code, name, district_name, regency_name, province_name, postal_code) VALUES",
+      "",
+      (v) => [
+        v.code,
+        v.district_code,
+        v.name,
+        v.district_name,
+        v.regency_name,
+        v.province_name,
+        v.postal_code ?? "",
+      ],
+      "villages_fts"
+    );
+  }
+
   // App Settings & Cache Epoch -----------------------------------------------
   async getCacheEpoch(): Promise<string> {
     await this.ensureInitialized();
@@ -1110,6 +1284,92 @@ export class TursoRepository implements Repository {
       args: [`%${clean.toLowerCase()}%`, limit],
     });
     return rs.rows.map((r) => mapDistrictRow(r as Record<string, unknown>));
+  }
+
+  async searchVillages(
+    query: string,
+    limit = 15
+  ): Promise<VillageSearchMatch[]> {
+    await this.ensureInitialized();
+    const clean = query.trim();
+    if (!clean) return [];
+
+    const mapMatchRow = (r: Record<string, unknown>): VillageSearchMatch => {
+      const villagePostal = r.v_postal_code ? String(r.v_postal_code) : null;
+      const dist = mapDistrictRow({
+        code: r.d_code,
+        regency_code: r.d_regency_code,
+        province_code: r.d_province_code,
+        name: r.d_name,
+        regency_name: r.d_regency_name,
+        province_name: r.d_province_name,
+        postal_codes_json: r.d_postal_codes_json,
+        latitude: r.d_latitude,
+        longitude: r.d_longitude,
+        search_text: r.d_search_text,
+      });
+      return {
+        village: {
+          code: String(r.v_code),
+          district_code: String(r.v_district_code),
+          name: String(r.v_name),
+          district_name: dist.name,
+          regency_name: dist.regency_name,
+          province_name: dist.province_name,
+          postal_code: villagePostal,
+        },
+        district: dist,
+      };
+    };
+
+    const selectCols = `
+      v.code AS v_code,
+      v.district_code AS v_district_code,
+      v.name AS v_name,
+      v.postal_code AS v_postal_code,
+      d.code AS d_code,
+      d.regency_code AS d_regency_code,
+      d.province_code AS d_province_code,
+      d.name AS d_name,
+      d.regency_name AS d_regency_name,
+      d.province_name AS d_province_name,
+      d.postal_codes_json AS d_postal_codes_json,
+      d.latitude AS d_latitude,
+      d.longitude AS d_longitude,
+      d.search_text AS d_search_text
+    `;
+
+    const ftsQuery = sanitizeFtsQuery(clean);
+    if (ftsQuery) {
+      try {
+        const rs = await this.client.execute({
+          sql: `SELECT ${selectCols}
+                FROM villages_fts f
+                JOIN villages v ON v.code = f.code
+                JOIN districts d ON d.code = v.district_code
+                WHERE villages_fts MATCH ?
+                ORDER BY rank, v.name ASC
+                LIMIT ?`,
+          args: [ftsQuery, limit],
+        });
+        if (rs.rows.length > 0) {
+          return rs.rows.map((r) => mapMatchRow(r as Record<string, unknown>));
+        }
+      } catch {
+        // Fall through to LIKE query
+      }
+    }
+
+    const rs = await this.client.execute({
+      sql: `SELECT ${selectCols}
+            FROM villages v
+            JOIN districts d ON d.code = v.district_code
+            WHERE LOWER(v.name) LIKE ?
+            ORDER BY v.name ASC
+            LIMIT ?`,
+      args: [`%${clean.toLowerCase()}%`, limit],
+    });
+    return rs.rows.map((r) => mapMatchRow(r as Record<string, unknown>));
   }
 
   async getDistrictByCode(code: string): Promise<District | null> {

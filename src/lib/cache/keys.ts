@@ -85,6 +85,15 @@ export const cacheKeys = {
     return `ongkir:loc:dist:${code}`;
   },
 
+  addressLookup(normalizedQuery: string): string {
+    const hash = crypto
+      .createHash("sha256")
+      .update(normalizedQuery)
+      .digest("hex")
+      .slice(0, 24);
+    return `ongkir:loc:addr:${hash}`;
+  },
+
   locationMapping(provider: ProviderId, districtCode: string): string {
     return `ongkir:locmap:${provider}:${districtCode}`;
   },

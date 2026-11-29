@@ -80,6 +80,10 @@ export interface CalculateRatesOptions {
 function buildInputLabel(point: RateRequestInput["origin"]): string {
   if (point.district_code) return `district:${point.district_code}`;
   if (point.postal_code) return `postal:${point.postal_code}`;
+  if (point.query) return `query:${point.query.slice(0, 60)}`;
+  if (point.village || point.district) {
+    return `addr:${[point.village, point.district, point.regency].filter(Boolean).join(", ").slice(0, 60)}`;
+  }
   return `coords:${point.latitude},${point.longitude}`;
 }
 
@@ -170,12 +174,21 @@ export async function calculateUnifiedRates(
       ? new Set(input.service_types)
       : null;
 
+  const routeOriginId =
+    originResolved.district.code === "000000" && originResolved.postalCode
+      ? `postal:${originResolved.postalCode}`
+      : originResolved.district.code;
+  const routeDestId =
+    destResolved.district.code === "000000" && destResolved.postalCode
+      ? `postal:${destResolved.postalCode}`
+      : destResolved.district.code;
+
   const epoch = await resolveCacheEpoch(cache, repo);
   const routeKey = cacheKeys.routeRate({
     epoch,
     namespace,
-    originCode: originResolved.district.code,
-    destCode: destResolved.district.code,
+    originCode: routeOriginId,
+    destCode: routeDestId,
     weightBucketGrams,
     req: input,
   });
@@ -667,6 +680,9 @@ export async function calculateUnifiedRates(
               regency_name: originResolved.district.regency_name,
               province_name: originResolved.district.province_name,
               postal_code: originLoc.postalCode,
+              ...(originResolved.matchedVillage
+                ? { matched_village: originResolved.matchedVillage }
+                : {}),
               latitude: originResolved.latitude,
               longitude: originResolved.longitude,
             },
@@ -676,6 +692,9 @@ export async function calculateUnifiedRates(
               regency_name: destResolved.district.regency_name,
               province_name: destResolved.district.province_name,
               postal_code: destLoc.postalCode,
+              ...(destResolved.matchedVillage
+                ? { matched_village: destResolved.matchedVillage }
+                : {}),
               latitude: destResolved.latitude,
               longitude: destResolved.longitude,
             },

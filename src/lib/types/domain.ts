@@ -132,6 +132,21 @@ export interface District {
   search_text: string;
 }
 
+export interface Village {
+  code: string;
+  district_code: string;
+  name: string;
+  district_name: string;
+  regency_name: string;
+  province_name: string;
+  postal_code: string | null;
+}
+
+export interface VillageSearchMatch {
+  village: Village;
+  district: District;
+}
+
 export interface LocationVendorMapping {
   id?: number;
   district_code: string;
@@ -210,6 +225,7 @@ export interface ResolvedLocationSummary {
   regency_name: string;
   province_name: string;
   postal_code: string | null;
+  matched_village?: string | null;
   latitude: number | null;
   longitude: number | null;
 }
@@ -249,6 +265,11 @@ export const LocationPointSchema = z
       .trim()
       .regex(/^\d{5}$/, "postal_code must be a 5-digit Indonesian postal code")
       .optional(),
+    query: z.string().trim().min(2).max(240).optional(),
+    village: z.string().trim().min(2).max(120).optional(),
+    district: z.string().trim().min(2).max(120).optional(),
+    regency: z.string().trim().min(2).max(120).optional(),
+    province: z.string().trim().min(2).max(120).optional(),
     latitude: z.number().min(-12).max(7).optional(),
     longitude: z.number().min(94).max(142).optional(),
   })
@@ -256,10 +277,13 @@ export const LocationPointSchema = z
     (val) =>
       Boolean(val.district_code) ||
       Boolean(val.postal_code) ||
+      Boolean(val.query) ||
+      Boolean(val.village) ||
+      Boolean(val.district) ||
       (val.latitude !== undefined && val.longitude !== undefined),
     {
       message:
-        "Each location requires district_code, postal_code, or latitude + longitude",
+        "Each location requires district_code, postal_code, query, village, district, or latitude + longitude",
     }
   );
 

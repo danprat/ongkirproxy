@@ -13,6 +13,8 @@ import type {
   ResolvedLocationSummary,
   RotationStrategy,
   VendorApiKey,
+  Village,
+  VillageSearchMatch,
 } from "../types/domain";
 
 export interface CreateVendorKeyInput {
@@ -148,6 +150,7 @@ export interface Repository {
 
   // Master Locations
   searchLocations(query: string, limit?: number): Promise<District[]>;
+  searchVillages(query: string, limit?: number): Promise<VillageSearchMatch[]>;
   getDistrictByCode(code: string): Promise<District | null>;
   getDistrictsByPostalCode(postalCode: string): Promise<District[]>;
   listProvinces(): Promise<Province[]>;
@@ -157,6 +160,12 @@ export interface Repository {
     provinces?: Province[];
     regencies?: Regency[];
     districts?: District[];
+  }): Promise<void>;
+  upsertFullIndonesiaBulk(data: {
+    provinces: Province[];
+    regencies: Regency[];
+    districts: District[];
+    villages: Village[];
   }): Promise<void>;
 
   // Vendor Location Mappings

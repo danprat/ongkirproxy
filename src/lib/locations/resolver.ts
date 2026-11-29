@@ -1,9 +1,11 @@
 import { cacheKeys, type CacheClient } from "../cache";
+import { getRuntimeConfig } from "../config";
 import type { Repository } from "../storage";
 import type {
   District,
   LocationPointInput,
   ProviderId,
+  VillageSearchMatch,
 } from "../types/domain";
 import { VendorAdapterError, type VendorAdapter } from "../vendors";
 import { formatOpenResiLocation } from "../vendors/openresi";
@@ -11,6 +13,7 @@ import { formatOpenResiLocation } from "../vendors/openresi";
 export interface CanonicalLocationResult {
   district: District;
   postalCode: string | null;
+  matchedVillage?: string | null;
   latitude: number | null;
   longitude: number | null;
   warning?: string;
@@ -25,6 +28,282 @@ export class LocationResolutionError extends Error {
 
 const DISTRICT_CACHE_TTL_SEC = 86400; // 24 hours
 const LOCATION_CACHE_TTL_SEC = 86400; // 24 hours
+
+interface ParsedAddressInput {
+  postalCode: string | null;
+  village: string | null;
+  district: string | null;
+  regency: string | null;
+  province: string | null;
+  cleanedSegments: string[];
+  rawText: string;
+}
+
+const DUSUN_NOISE_REGEX =
+  /^(?:dusun|dsn\.?|dukuh|dk\.?|kampung|kp\.?|gang|gg\.?|jl\.?|jalan|blok|perum|perumahan|rt\s*\d+|rw\s*\d+|no\.?\s*\d+)\b/i;
+
+function stripAdminPrefix(segment: string): string {
+  return segment
+    .replace(
+      /^(?:kelurahan|kel\.?|desa|ds\.?|kecamatan|kec\.?|kabupaten|kab\.?|kota\s+administrasi|kota\s+adm\.?|kota|provinsi|prov\.?)\s+/i,
+      ""
+    )
+    .replace(/\b(?:rt\s*\d+|rw\s*\d+|rt\/rw\s*[\d/]+)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function parseIndonesianAddressInput(
+  point: LocationPointInput
+): ParsedAddressInput {
+  let postalCode = point.postal_code ?? null;
+  let village = point.village ? stripAdminPrefix(point.village) : null;
+  let district = point.district ? stripAdminPrefix(point.district) : null;
+  let regency = point.regency ? stripAdminPrefix(point.regency) : null;
+  let province = point.province ? stripAdminPrefix(point.province) : null;
+
+  const rawText = (
+    point.query ??
+    [point.village, point.district, point.regency, point.province]
+      .filter(Boolean)
+      .join(", ")
+  ).trim();
+
+  if (!postalCode && rawText) {
+    const zipMatch = rawText.match(/\b([1-9]\d{4})\b/);
+    if (zipMatch) {
+      postalCode = zipMatch[1];
+    }
+  }
+
+  const textNoZip = rawText
+    .replace(/\(?\b[1-9]\d{4}\b\)?/g, " ")
+    .replace(/[()]/g, " ")
+    .trim();
+
+  const rawSegments = textNoZip
+    .split(/[,;/]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const cleanedSegments: string[] = [];
+
+  for (const seg of rawSegments) {
+    if (DUSUN_NOISE_REGEX.test(seg)) {
+      if (rawSegments.length > 1) {
+        continue;
+      }
+      // Single comma-less segment starting with Dusun/Jl/etc.: keep remaining tokens
+      const withoutNoise = seg
+        .replace(
+          /^(?:dusun|dsn\.?|dukuh|dk\.?|kampung|kp\.?|gang|gg\.?|jl\.?|jalan)\s+[^\s]+/i,
+          ""
+        )
+        .replace(/\b(?:rt\s*\d+|rw\s*\d+|no\.?\s*\d+)\b/gi, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      const candidate = stripAdminPrefix(withoutNoise || seg);
+      if (candidate.length >= 2) {
+        cleanedSegments.push(candidate);
+      }
+      continue;
+    }
+    if (!village && /^(?:desa|ds\.?|kelurahan|kel\.?)\s+/i.test(seg)) {
+      const cleaned = stripAdminPrefix(seg);
+      if (cleaned.length >= 2) {
+        village = cleaned;
+        cleanedSegments.push(cleaned);
+        continue;
+      }
+    }
+    if (!district && /^(?:kecamatan|kec\.?)\s+/i.test(seg)) {
+      const cleaned = stripAdminPrefix(seg);
+      if (cleaned.length >= 2) {
+        district = cleaned;
+        cleanedSegments.push(cleaned);
+        continue;
+      }
+    }
+    if (
+      !regency &&
+      /^(?:kabupaten|kab\.?|kota\s+administrasi|kota\s+adm\.?|kota)\s+/i.test(
+        seg
+      )
+    ) {
+      const cleaned = stripAdminPrefix(seg);
+      if (cleaned.length >= 2) {
+        regency = cleaned;
+        cleanedSegments.push(cleaned);
+        continue;
+      }
+    }
+    if (!province && /^(?:provinsi|prov\.?)\s+/i.test(seg)) {
+      const cleaned = stripAdminPrefix(seg);
+      if (cleaned.length >= 2) {
+        province = cleaned;
+        cleanedSegments.push(cleaned);
+        continue;
+      }
+    }
+
+    const stripped = stripAdminPrefix(seg);
+    if (stripped.length >= 2) {
+      cleanedSegments.push(stripped);
+    }
+  }
+
+  return {
+    postalCode,
+    village,
+    district,
+    regency,
+    province,
+    cleanedSegments,
+    rawText,
+  };
+}
+
+function scoreDistrictCandidate(
+  d: District,
+  parsed: ParsedAddressInput
+): number {
+  let score = 0;
+  const distLower = d.name.toLowerCase();
+  const regLower = d.regency_name.toLowerCase();
+  const provLower = d.province_name.toLowerCase();
+
+  if (parsed.district) {
+    const qDist = parsed.district.toLowerCase();
+    if (distLower === qDist) score += 120;
+    else if (distLower.includes(qDist) || qDist.includes(distLower)) score += 60;
+  }
+
+  if (parsed.regency) {
+    const qReg = parsed.regency.toLowerCase();
+    if (regLower.includes(qReg) || qReg.includes(stripAdminPrefix(regLower))) {
+      score += 80;
+    }
+  }
+
+  if (parsed.province) {
+    const qProv = parsed.province.toLowerCase();
+    if (provLower.includes(qProv)) score += 30;
+  }
+
+  for (const seg of parsed.cleanedSegments) {
+    const s = seg.toLowerCase();
+    if (distLower === s) score += 50;
+    else if (distLower.includes(s)) score += 20;
+    if (regLower.includes(s)) score += 35;
+    if (provLower.includes(s)) score += 15;
+    for (const token of s.split(/\s+/)) {
+      if (token.length >= 3) {
+        if (distLower === token) score += 25;
+        else if (distLower.includes(token)) score += 10;
+        if (regLower.includes(token)) score += 12;
+      }
+    }
+  }
+
+  if (parsed.postalCode && d.postal_codes.includes(parsed.postalCode)) {
+    score += 70;
+  }
+
+  return score;
+}
+
+function scoreVillageCandidate(
+  m: VillageSearchMatch,
+  parsed: ParsedAddressInput
+): number {
+  let score = scoreDistrictCandidate(m.district, parsed);
+  const vLower = m.village.name.toLowerCase();
+
+  if (parsed.village) {
+    const qV = parsed.village.toLowerCase();
+    if (vLower === qV) score += 140;
+    else if (vLower.includes(qV) || qV.includes(vLower)) score += 70;
+  }
+
+  for (const seg of parsed.cleanedSegments) {
+    const s = seg.toLowerCase();
+    if (vLower === s) score += 60;
+    else if (vLower.includes(s)) score += 25;
+    for (const token of s.split(/\s+/)) {
+      if (token.length >= 3 && (vLower === token || vLower.includes(token))) {
+        score += 20;
+      }
+    }
+  }
+
+  if (parsed.postalCode && m.village.postal_code === parsed.postalCode) {
+    score += 100;
+  }
+
+  return score;
+}
+
+async function resolveUnknownPostalViaOpenResi(
+  postalCode: string,
+  repo: Repository
+): Promise<{ district: District | null; labelHint: string | null }> {
+  const cfg = getRuntimeConfig();
+  if (!cfg.openresiBaseUrl) {
+    return { district: null, labelHint: null };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (cfg.openresiApiKey) {
+      headers["x-api-key"] = cfg.openresiApiKey;
+      headers.Authorization = `Bearer ${cfg.openresiApiKey}`;
+    }
+    const res = await fetch(
+      `${cfg.openresiBaseUrl}/api/locations?q=${encodeURIComponent(postalCode)}&limit=5`,
+      { headers, signal: controller.signal }
+    );
+    if (!res.ok) return { district: null, labelHint: null };
+    const json = (await res.json()) as {
+      data?: Array<{
+        district?: string;
+        subdistrict?: string;
+        city?: string;
+        province?: string;
+        label?: string;
+      }>;
+    };
+    const first = json.data?.[0];
+    if (!first) return { district: null, labelHint: null };
+
+    const terms = [
+      first.district ?? first.subdistrict ?? "",
+      first.city ?? "",
+    ]
+      .join(" ")
+      .replace(/\b(kec\.?|kab\.?|kota)\s*/gi, "")
+      .trim();
+
+    if (terms.length >= 2) {
+      const matches = await repo.searchLocations(terms, 5);
+      if (matches.length > 0) {
+        return {
+          district: matches[0],
+          labelHint: first.label ?? terms,
+        };
+      }
+    }
+    return {
+      district: null,
+      labelHint: first.label ?? (terms || null),
+    };
+  } catch {
+    return { district: null, labelHint: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export async function resolveCanonicalLocation(
   point: LocationPointInput,
@@ -54,24 +333,249 @@ export async function resolveCanonicalLocation(
     };
   }
 
-  if (point.postal_code) {
+  const hasAddressFields =
+    Boolean(point.query) ||
+    Boolean(point.village) ||
+    Boolean(point.district) ||
+    Boolean(point.regency);
+
+  if (point.postal_code && !hasAddressFields) {
     const matches = await repo.getDistrictsByPostalCode(point.postal_code);
-    if (matches.length === 0) {
-      throw new LocationResolutionError(
-        `Postal code ${point.postal_code} not found in master locations`
+    if (matches.length > 0) {
+      const chosen = matches[0];
+      return {
+        district: chosen,
+        postalCode: point.postal_code,
+        latitude: point.latitude ?? chosen.latitude,
+        longitude: point.longitude ?? chosen.longitude,
+        warning:
+          matches.length > 1
+            ? `Postal code ${point.postal_code} maps to ${matches.length} districts; resolved to ${chosen.name} (${chosen.code}). Send district_code for exact precision.`
+            : undefined,
+      };
+    }
+
+    const cacheKey = cacheKeys.addressLookup(`postal:${point.postal_code}`);
+    const cachedUnknown = cache
+      ? await cache.get<CanonicalLocationResult>(cacheKey)
+      : null;
+    if (cachedUnknown) {
+      return cachedUnknown;
+    }
+
+    const fallback = await resolveUnknownPostalViaOpenResi(
+      point.postal_code,
+      repo
+    );
+    if (fallback.district) {
+      const res: CanonicalLocationResult = {
+        district: fallback.district,
+        postalCode: point.postal_code,
+        latitude: point.latitude ?? fallback.district.latitude,
+        longitude: point.longitude ?? fallback.district.longitude,
+        warning: `Postal code ${point.postal_code} auto-resolved via external directory to ${fallback.district.name}, ${fallback.district.regency_name} (${fallback.district.code}).`,
+      };
+      if (cache) await cache.set(cacheKey, res, LOCATION_CACHE_TTL_SEC);
+      return res;
+    }
+
+    const syntheticPostal: District = {
+      code: "000000",
+      regency_code: "0000",
+      province_code: "00",
+      name: fallback.labelHint ?? `Postal ${point.postal_code}`,
+      regency_name: "Indonesia",
+      province_name: "Indonesia",
+      postal_codes: [point.postal_code],
+      latitude: point.latitude ?? null,
+      longitude: point.longitude ?? null,
+      search_text: `postal ${point.postal_code}`,
+    };
+    const passthroughRes: CanonicalLocationResult = {
+      district: syntheticPostal,
+      postalCode: point.postal_code,
+      latitude: point.latitude ?? null,
+      longitude: point.longitude ?? null,
+      warning: `Postal code ${point.postal_code} is not in local master database; using direct postal passthrough.`,
+    };
+    if (cache) await cache.set(cacheKey, passthroughRes, 3600);
+    return passthroughRes;
+  }
+
+  if (hasAddressFields) {
+    const parsed = parseIndonesianAddressInput(point);
+    const cacheKey = cacheKeys.addressLookup(
+      JSON.stringify({
+        p: parsed.postalCode,
+        v: parsed.village,
+        d: parsed.district,
+        r: parsed.regency,
+        pr: parsed.province,
+        q: parsed.rawText.toLowerCase(),
+      })
+    );
+    const cachedAddr = cache
+      ? await cache.get<CanonicalLocationResult>(cacheKey)
+      : null;
+    if (cachedAddr) {
+      return {
+        ...cachedAddr,
+        latitude: point.latitude ?? cachedAddr.latitude,
+        longitude: point.longitude ?? cachedAddr.longitude,
+      };
+    }
+
+    // 1. Try village + district/regency resolution when village hint is present
+    if (parsed.village) {
+      const vQuery = [parsed.village, parsed.district, parsed.regency]
+        .filter(Boolean)
+        .join(" ");
+      const vMatches = await repo.searchVillages(vQuery, 10);
+      if (vMatches.length > 0) {
+        const ranked = [...vMatches].sort(
+          (a, b) =>
+            scoreVillageCandidate(b, parsed) - scoreVillageCandidate(a, parsed)
+        );
+        const best = ranked[0];
+        const postalCode =
+          parsed.postalCode ??
+          best.village.postal_code ??
+          best.district.postal_codes[0] ??
+          null;
+        const result: CanonicalLocationResult = {
+          district: best.district,
+          postalCode,
+          matchedVillage: best.village.name,
+          latitude: point.latitude ?? best.district.latitude,
+          longitude: point.longitude ?? best.district.longitude,
+          warning: `Resolved "${parsed.rawText}" to Desa/Kel. ${best.village.name}, Kec. ${best.district.name}, ${best.district.regency_name} (${best.district.code}${postalCode ? `, postal ${postalCode}` : ""}).`,
+        };
+        if (cache) await cache.set(cacheKey, result, LOCATION_CACHE_TTL_SEC);
+        return result;
+      }
+    }
+
+    // 2. Try explicit district + regency/province resolution
+    if (parsed.district) {
+      const dQuery = [parsed.district, parsed.regency, parsed.province]
+        .filter(Boolean)
+        .join(" ");
+      const dMatches = await repo.searchLocations(dQuery, 10);
+      if (dMatches.length > 0) {
+        const ranked = [...dMatches].sort(
+          (a, b) =>
+            scoreDistrictCandidate(b, parsed) -
+            scoreDistrictCandidate(a, parsed)
+        );
+        const best = ranked[0];
+        const postalCode = parsed.postalCode ?? best.postal_codes[0] ?? null;
+        const result: CanonicalLocationResult = {
+          district: best,
+          postalCode,
+          latitude: point.latitude ?? best.latitude,
+          longitude: point.longitude ?? best.longitude,
+          warning: `Resolved "${parsed.rawText}" to Kec. ${best.name}, ${best.regency_name} (${best.code}${postalCode ? `, postal ${postalCode}` : ""}).`,
+        };
+        if (cache) await cache.set(cacheKey, result, LOCATION_CACHE_TTL_SEC);
+        return result;
+      }
+    }
+
+    // 3. Unstructured free-text fallback: search villages & districts using sliding segments / right-most terms
+    const segs = parsed.cleanedSegments;
+    const candidateQueries: string[] = [];
+    if (segs.length >= 2) {
+      candidateQueries.push(segs.slice(-2).join(" "));
+      candidateQueries.push(segs.slice(0, 2).join(" "));
+      candidateQueries.push(segs.join(" "));
+      for (let i = segs.length - 1; i >= 0; i--) {
+        if (!candidateQueries.includes(segs[i])) {
+          candidateQueries.push(segs[i]);
+        }
+      }
+    } else if (segs.length === 1) {
+      candidateQueries.push(segs[0]);
+      // Strip leading dusun words in comma-less strings like "Dusun Kalisube Pasinggangan Banyumas"
+      const words = segs[0]
+        .replace(
+          /\b(?:dusun|dsn\.?|dukuh|dk\.?|desa|ds\.?|kelurahan|kel\.?|kecamatan|kec\.?|kabupaten|kab\.?)\b/gi,
+          " "
+        )
+        .replace(/\s+/g, " ")
+        .trim()
+        .split(" ")
+        .filter((w) => w.length >= 2);
+      if (words.length >= 2) {
+        candidateQueries.push(words.join(" "));
+        candidateQueries.push(words.slice(-2).join(" "));
+        if (words.length >= 3) {
+          candidateQueries.push(words.slice(-3).join(" "));
+        }
+      }
+    }
+
+    for (const q of candidateQueries) {
+      if (!q || q.length < 2) continue;
+
+      const vMatches = await repo.searchVillages(q, 8);
+      if (vMatches.length > 0) {
+        const rankedV = [...vMatches].sort(
+          (a, b) =>
+            scoreVillageCandidate(b, parsed) - scoreVillageCandidate(a, parsed)
+        );
+        const topV = rankedV[0];
+        if (scoreVillageCandidate(topV, parsed) > 0 || vMatches.length === 1) {
+          const postalCode =
+            parsed.postalCode ??
+            topV.village.postal_code ??
+            topV.district.postal_codes[0] ??
+            null;
+          const result: CanonicalLocationResult = {
+            district: topV.district,
+            postalCode,
+            matchedVillage: topV.village.name,
+            latitude: point.latitude ?? topV.district.latitude,
+            longitude: point.longitude ?? topV.district.longitude,
+            warning: `Resolved "${parsed.rawText}" to Desa/Kel. ${topV.village.name}, Kec. ${topV.district.name}, ${topV.district.regency_name} (${topV.district.code}${postalCode ? `, postal ${postalCode}` : ""}).`,
+          };
+          if (cache) await cache.set(cacheKey, result, LOCATION_CACHE_TTL_SEC);
+          return result;
+        }
+      }
+
+      const dMatches = await repo.searchLocations(q, 8);
+      if (dMatches.length > 0) {
+        const rankedD = [...dMatches].sort(
+          (a, b) =>
+            scoreDistrictCandidate(b, parsed) -
+            scoreDistrictCandidate(a, parsed)
+        );
+        const bestD = rankedD[0];
+        const postalCode = parsed.postalCode ?? bestD.postal_codes[0] ?? null;
+        const result: CanonicalLocationResult = {
+          district: bestD,
+          postalCode,
+          latitude: point.latitude ?? bestD.latitude,
+          longitude: point.longitude ?? bestD.longitude,
+          warning: `Resolved "${parsed.rawText}" to Kec. ${bestD.name}, ${bestD.regency_name} (${bestD.code}${postalCode ? `, postal ${postalCode}` : ""}).`,
+        };
+        if (cache) await cache.set(cacheKey, result, LOCATION_CACHE_TTL_SEC);
+        return result;
+      }
+    }
+
+    // 4. Last resort: if postal_code was embedded in query, resolve via postal code
+    if (parsed.postalCode) {
+      return resolveCanonicalLocation(
+        { postal_code: parsed.postalCode, latitude: point.latitude, longitude: point.longitude },
+        repo,
+        cache
       );
     }
-    const chosen = matches[0];
-    return {
-      district: chosen,
-      postalCode: point.postal_code,
-      latitude: point.latitude ?? chosen.latitude,
-      longitude: point.longitude ?? chosen.longitude,
-      warning:
-        matches.length > 1
-          ? `Postal code ${point.postal_code} maps to ${matches.length} districts; resolved to ${chosen.name} (${chosen.code}). Send district_code for exact precision.`
-          : undefined,
-    };
+
+    throw new LocationResolutionError(
+      `Could not resolve Indonesian location from "${parsed.rawText}". Include a clearer kecamatan or desa name.`
+    );
   }
 
   if (point.latitude !== undefined && point.longitude !== undefined) {
@@ -96,7 +600,7 @@ export async function resolveCanonicalLocation(
   }
 
   throw new LocationResolutionError(
-    "Location point must specify district_code, postal_code, or latitude+longitude"
+    "Location point must specify district_code, postal_code, query/village/district, or latitude+longitude"
   );
 }
 
@@ -126,13 +630,33 @@ export async function resolveVendorLocationId(params: {
   if (district.code === "000000") {
     if (provider === "biteship") {
       return {
-        vendorLocationId: "",
+        vendorLocationId: explicitPostalCode ? `postal:${explicitPostalCode}` : "",
         postalCode: explicitPostalCode,
       };
     }
+    if (explicitPostalCode) {
+      if (provider === "openresi") {
+        return {
+          vendorLocationId: explicitPostalCode,
+          postalCode: explicitPostalCode,
+        };
+      }
+      if (provider === "rajaongkir") {
+        const resolved = await adapter.resolveLocation(
+          district,
+          apiKey,
+          baseUrl,
+          signal
+        );
+        return {
+          vendorLocationId: resolved.vendorLocationId,
+          postalCode: resolved.postalCode ?? explicitPostalCode,
+        };
+      }
+    }
     throw new VendorAdapterError(
       "location_not_found",
-      `Provider ${provider} requires district_code or postal_code`
+      `Provider ${provider} requires a resolved 6-digit district_code`
     );
   }
 

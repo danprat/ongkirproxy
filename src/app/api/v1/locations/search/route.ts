@@ -51,22 +51,71 @@ export async function GET(request: Request) {
   const repo = getRepository();
   const items = await repo.searchLocations(q, limit);
 
+  interface SearchResultRow {
+    district_code: string;
+    district_name: string;
+    regency_code: string;
+    regency_name: string;
+    province_code: string;
+    province_name: string;
+    postal_codes: string[];
+    matched_village?: string | null;
+    latitude: number | null;
+    longitude: number | null;
+    label: string;
+  }
+
+  const out: SearchResultRow[] = items.map((d) => ({
+    district_code: d.code,
+    district_name: d.name,
+    regency_code: d.regency_code,
+    regency_name: d.regency_name,
+    province_code: d.province_code,
+    province_name: d.province_name,
+    postal_codes: d.postal_codes,
+    matched_village: null,
+    latitude: d.latitude,
+    longitude: d.longitude,
+    label: `${d.name}, ${d.regency_name}, ${d.province_name}`,
+  }));
+
+  if (out.length < limit) {
+    const villageMatches = await repo.searchVillages(q, limit - out.length + 5);
+    const seenKeys = new Set<string>();
+    for (const vm of villageMatches) {
+      if (out.length >= limit) break;
+      const key = `${vm.district.code}:${vm.village.name.toLowerCase()}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+
+      const prioritizedPostal = vm.village.postal_code
+        ? [
+            vm.village.postal_code,
+            ...vm.district.postal_codes.filter((p) => p !== vm.village.postal_code),
+          ]
+        : vm.district.postal_codes;
+
+      out.push({
+        district_code: vm.district.code,
+        district_name: vm.district.name,
+        regency_code: vm.district.regency_code,
+        regency_name: vm.district.regency_name,
+        province_code: vm.district.province_code,
+        province_name: vm.district.province_name,
+        postal_codes: prioritizedPostal,
+        matched_village: vm.village.name,
+        latitude: vm.district.latitude,
+        longitude: vm.district.longitude,
+        label: `Desa/Kel. ${vm.village.name}, Kec. ${vm.district.name}, ${vm.district.regency_name}, ${vm.district.province_name}`,
+      });
+    }
+  }
+
   return NextResponse.json(
     {
       success: true,
-      count: items.length,
-      data: items.map((d) => ({
-        district_code: d.code,
-        district_name: d.name,
-        regency_code: d.regency_code,
-        regency_name: d.regency_name,
-        province_code: d.province_code,
-        province_name: d.province_name,
-        postal_codes: d.postal_codes,
-        latitude: d.latitude,
-        longitude: d.longitude,
-        label: `${d.name}, ${d.regency_name}, ${d.province_name}`,
-      })),
+      count: out.length,
+      data: out,
     },
     { status: 200, headers }
   );

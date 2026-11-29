@@ -116,6 +116,27 @@ CREATE TABLE IF NOT EXISTS district_postal_codes (
 CREATE INDEX IF NOT EXISTS district_postal_codes_district_code_idx
   ON district_postal_codes (district_code);
 
+CREATE TABLE IF NOT EXISTS villages (
+  code TEXT PRIMARY KEY,
+  district_code TEXT NOT NULL REFERENCES districts(code) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  postal_code TEXT NULL
+);
+
+CREATE INDEX IF NOT EXISTS villages_district_code_idx
+  ON villages (district_code);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS villages_fts USING fts5(
+  code UNINDEXED,
+  district_code UNINDEXED,
+  name,
+  district_name,
+  regency_name,
+  province_name,
+  postal_code,
+  tokenize='unicode61'
+);
+
 CREATE TABLE IF NOT EXISTS location_vendor_mappings (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   district_code TEXT NOT NULL REFERENCES districts(code) ON DELETE CASCADE,

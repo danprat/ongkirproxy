@@ -29,7 +29,7 @@ export function buildOpenApiSpec(serverUrl = "") {
             district_code: {
               type: "string",
               pattern: "^\\d{6}$",
-              example: "317405",
+              example: "317407",
               description: "6-digit Kemendagri district code",
             },
             postal_code: {
@@ -37,6 +37,30 @@ export function buildOpenApiSpec(serverUrl = "") {
               pattern: "^\\d{5}$",
               example: "12110",
               description: "5-digit Indonesian postal code",
+            },
+            query: {
+              type: "string",
+              example: "Dusun Kalisube, Desa Pasinggangan, Kec. Banyumas",
+              description: "Free-text Indonesian address (dusun/desa/kecamatan, no postal code required)",
+            },
+            village: {
+              type: "string",
+              example: "Pasinggangan",
+              description: "Desa / Kelurahan name",
+            },
+            district: {
+              type: "string",
+              example: "Banyumas",
+              description: "Kecamatan name",
+            },
+            regency: {
+              type: "string",
+              example: "Banyumas",
+              description: "Kota / Kabupaten name",
+            },
+            province: {
+              type: "string",
+              example: "Jawa Tengah",
             },
             latitude: { type: "number", example: -6.2441 },
             longitude: { type: "number", example: 106.7995 },
