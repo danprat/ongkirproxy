@@ -63,6 +63,9 @@ export function OverviewTab({
 }) {
   const [selectedLog, setSelectedLog] = useState<RequestLog | null>(null);
   const [purging, setPurging] = useState(false);
+  const [clearingLogs, setClearingLogs] = useState<"prune7" | "all" | null>(
+    null
+  );
   const [purgeMsg, setPurgeMsg] = useState<string | null>(null);
 
   const handlePurgeCache = async () => {
@@ -83,6 +86,38 @@ export function OverviewTab({
       }
     } finally {
       setPurging(false);
+    }
+  };
+
+  const handleClearLogs = async (olderThanDays?: number) => {
+    if (
+      olderThanDays === undefined &&
+      !window.confirm("Clear ALL request logs from database?")
+    ) {
+      return;
+    }
+    setClearingLogs(olderThanDays ? "prune7" : "all");
+    setPurgeMsg(null);
+    try {
+      const url = olderThanDays
+        ? `/api/admin/logs?older_than_days=${olderThanDays}`
+        : "/api/admin/logs?mode=all";
+      const res = await fetch(url, { method: "DELETE" });
+      const json = (await res.json()) as {
+        success?: boolean;
+        deleted_count?: number;
+        pruned_l2_cache?: number;
+      };
+      if (json.success) {
+        setPurgeMsg(
+          olderThanDays
+            ? `Pruned ${json.deleted_count ?? 0} logs older than ${olderThanDays}d (and ${json.pruned_l2_cache ?? 0} expired cache rows)`
+            : `Cleared all ${json.deleted_count ?? 0} request logs`
+        );
+        onRefresh();
+      }
+    } finally {
+      setClearingLogs(null);
     }
   };
 
@@ -246,10 +281,29 @@ export function OverviewTab({
 
       {/* Recent Request Logs */}
       <div className="overflow-hidden rounded-xl border border-[#334155] bg-[#0E1223]">
-        <div className="border-b border-[#334155] px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#334155] px-5 py-3.5">
           <h2 className="text-sm font-semibold text-white">
             Recent Rate Requests (Click a row to inspect Failover Trace)
           </h2>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleClearLogs(7)}
+              disabled={clearingLogs !== null}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#334155] bg-[#1A1E2F] px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:border-slate-500 disabled:opacity-50"
+            >
+              {clearingLogs === "prune7" ? "Pruning..." : "Prune >7d"}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleClearLogs(undefined)}
+              disabled={clearingLogs !== null || data.recent_logs.length === 0}
+              className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1 font-mono text-[11px] text-red-300 hover:bg-red-500/20 disabled:opacity-40"
+            >
+              <Trash2 className="h-3 w-3" />
+              {clearingLogs === "all" ? "Clearing..." : "Clear All Logs"}
+            </button>
+          </div>
         </div>
 
         {data.recent_logs.length === 0 ? (

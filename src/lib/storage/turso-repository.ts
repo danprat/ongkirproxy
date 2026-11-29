@@ -1613,10 +1613,71 @@ export class TursoRepository implements Repository {
       ],
     });
 
+    const insertedId = rs.lastInsertRowid ? Number(rs.lastInsertRowid) : undefined;
+    if (insertedId && insertedId % 50 === 0) {
+      void this.pruneExpiredData().catch(() => undefined);
+    }
+
     return {
       ...log,
-      id: rs.lastInsertRowid ? Number(rs.lastInsertRowid) : undefined,
+      id: insertedId,
       created_at: now,
+    };
+  }
+
+  async clearRequestLogs(options?: {
+    olderThanDays?: number;
+  }): Promise<number> {
+    await this.ensureInitialized();
+    const days = options?.olderThanDays;
+    if (days !== undefined && days > 0) {
+      const cutoff = new Date(
+        Date.now() - days * 86_400_000
+      ).toISOString();
+      const rs = await this.client.execute({
+        sql: `DELETE FROM request_logs WHERE created_at < ?`,
+        args: [cutoff],
+      });
+      return rs.rowsAffected;
+    }
+
+    const rs = await this.client.execute(`DELETE FROM request_logs`);
+    return rs.rowsAffected;
+  }
+
+  async pruneExpiredData(): Promise<{
+    pruned_logs: number;
+    pruned_l2_cache: number;
+  }> {
+    await this.ensureInitialized();
+    const cfg = getRuntimeConfig();
+    const nowIso = new Date().toISOString();
+    const cutoffIso = new Date(
+      Date.now() - cfg.logRetentionDays * 86_400_000
+    ).toISOString();
+
+    const [byAge, byMaxRows, expiredCache] = await this.client.batch(
+      [
+        {
+          sql: `DELETE FROM request_logs WHERE created_at < ?`,
+          args: [cutoffIso],
+        },
+        {
+          sql: `DELETE FROM request_logs WHERE id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT ?)`,
+          args: [cfg.logMaxRows],
+        },
+        {
+          sql: `DELETE FROM rate_cache WHERE expires_at <= ?`,
+          args: [nowIso],
+        },
+      ],
+      "write"
+    );
+
+    return {
+      pruned_logs:
+        Number(byAge.rowsAffected ?? 0) + Number(byMaxRows.rowsAffected ?? 0),
+      pruned_l2_cache: Number(expiredCache.rowsAffected ?? 0),
     };
   }
 

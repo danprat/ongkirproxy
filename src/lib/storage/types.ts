@@ -201,5 +201,10 @@ export interface Repository {
     log: Omit<RequestLog, "id" | "created_at">
   ): Promise<RequestLog>;
   listRequestLogs(filter?: LogQueryFilter): Promise<RequestLog[]>;
+  clearRequestLogs(options?: { olderThanDays?: number }): Promise<number>;
+  pruneExpiredData(): Promise<{
+    pruned_logs: number;
+    pruned_l2_cache: number;
+  }>;
   getOverviewStats(): Promise<OverviewStats>;
 }

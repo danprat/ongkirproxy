@@ -25,6 +25,8 @@ export interface RuntimeConfig {
   openresiApiKey: string | null;
   openresiCircuitThreshold: number;
   openresiCircuitCooldownSec: number;
+  logRetentionDays: number;
+  logMaxRows: number;
 }
 
 const DEFAULT_DEV_ENCRYPTION_KEY =
@@ -124,5 +126,7 @@ export function getRuntimeConfig(): RuntimeConfig {
       process.env.OPENRESI_CIRCUIT_COOLDOWN_SEC,
       300
     ),
+    logRetentionDays: parsePositiveInt(process.env.LOG_RETENTION_DAYS, 30),
+    logMaxRows: parsePositiveInt(process.env.LOG_MAX_ROWS, 10000),
   };
 }
