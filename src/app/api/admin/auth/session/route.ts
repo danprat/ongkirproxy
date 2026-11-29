@@ -8,14 +8,10 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const cfg = getRuntimeConfig();
   const session = await getAdminSession();
-  const isDefaultLocalCreds =
-    cfg.adminEmail === "admin@ongkirproxy.local" &&
-    cfg.adminPassword === "admin123456";
 
   return NextResponse.json({
     authenticated: Boolean(session),
     session,
     vendorMode: cfg.vendorMode,
-    showDefaultHint: isDefaultLocalCreds,
   });
 }

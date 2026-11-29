@@ -3,28 +3,21 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, Lock, LogIn, Shield } from "lucide-react";
+import { ArrowLeft, LogIn, Shield } from "lucide-react";
 
 export default function LoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [showDefaultHint, setShowDefaultHint] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     fetch("/api/admin/auth/session")
       .then((r) => r.json())
-      .then((d: { authenticated?: boolean; showDefaultHint?: boolean }) => {
+      .then((d: { authenticated?: boolean }) => {
         if (d.authenticated) {
           router.replace("/admin");
-          return;
-        }
-        if (d.showDefaultHint) {
-          setShowDefaultHint(true);
-          setEmail("admin@ongkirproxy.local");
-          setPassword("admin123456");
         }
       })
       .catch(() => undefined);
@@ -82,18 +75,6 @@ export default function LoginPage() {
               </p>
             </div>
           </div>
-
-          {showDefaultHint && (
-            <div className="mt-4 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs text-slate-300">
-              <div className="flex items-center gap-1.5 font-mono font-semibold text-emerald-300">
-                <Lock className="h-3.5 w-3.5" />
-                Local Dev Credentials Pre-filled
-              </div>
-              <div className="mt-1 font-mono text-[11px] text-[#94A3B8]">
-                admin@ongkirproxy.local / admin123456
-              </div>
-            </div>
-          )}
 
           <form onSubmit={handleSubmit} className="mt-5 space-y-4">
             <div>

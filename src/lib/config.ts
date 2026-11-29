@@ -39,8 +39,10 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 }
 
 export function getRuntimeConfig(): RuntimeConfig {
-  const tursoUrl =
-    process.env.TURSO_DATABASE_URL?.trim() || "file:.local-data/ongkir.db";
+  const defaultLocalDb = process.env.VERCEL
+    ? "file:/tmp/ongkir.db"
+    : "file:.local-data/ongkir.db";
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim() || defaultLocalDb;
   const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim() || null;
   const isRemoteTurso =
     tursoUrl.startsWith("libsql://") ||
