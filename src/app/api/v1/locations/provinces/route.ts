@@ -1,0 +1,37 @@
+import { NextResponse } from "next/server";
+import { getAdminSession } from "@/lib/auth/admin-auth";
+import {
+  authenticateClientRequest,
+  extractClientApiKey,
+} from "@/lib/auth/client-auth";
+import { getRepository } from "@/lib/storage";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function GET(request: Request) {
+  let headers: Record<string, string> = {};
+  if (extractClientApiKey(request)) {
+    const auth = await authenticateClientRequest(request);
+    if (!auth.ok) return auth.response;
+    headers = auth.rateLimitHeaders;
+  } else {
+    const admin = await getAdminSession();
+    if (!admin) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: { code: "UNAUTHORIZED", message: "Missing x-api-key header" },
+        },
+        { status: 401 }
+      );
+    }
+  }
+
+  const repo = getRepository();
+  const provinces = await repo.listProvinces();
+  return NextResponse.json(
+    { success: true, count: provinces.length, data: provinces },
+    { status: 200, headers }
+  );
+}

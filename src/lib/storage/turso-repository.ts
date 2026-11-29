@@ -1,0 +1,1352 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { createClient, type Client, type InStatement } from "@libsql/client";
+import {
+  SEED_DISTRICTS,
+  SEED_PROVINCES,
+  SEED_REGENCIES,
+} from "@/data/indonesia-locations-seed";
+import { getRuntimeConfig } from "../config";
+import { encryptSecret, hashApiKey, maskSecret } from "../crypto";
+import type {
+  CacheLayer,
+  ClientApiKey,
+  District,
+  FallbackAttempt,
+  KeyStatus,
+  LocationVendorMapping,
+  ProviderConfig,
+  ProviderId,
+  Province,
+  Regency,
+  RequestLog,
+  RotationStrategy,
+  VendorApiKey,
+} from "../types/domain";
+import type {
+  CachedRoutePayload,
+  CreateClientKeyInput,
+  CreateVendorKeyInput,
+  L2RateCacheEntry,
+  LogQueryFilter,
+  OverviewStats,
+  Repository,
+  UpdateClientKeyInput,
+  UpdateProviderConfigInput,
+  UpdateVendorKeyInput,
+} from "./types";
+
+export const DEMO_CLIENT_API_KEY = "ongkir_test_demo_key_12345";
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS provider_configs (
+    provider TEXT PRIMARY KEY CHECK (provider IN ('rajaongkir', 'biteship', 'apicoid')),
+    display_name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL UNIQUE CHECK (priority > 0),
+    rotation_strategy TEXT NOT NULL DEFAULT 'round_robin'
+      CHECK (rotation_strategy IN ('round_robin', 'priority', 'least_used')),
+    timeout_ms INTEGER NOT NULL DEFAULT 5000 CHECK (timeout_ms BETWEEN 500 AND 15000),
+    supports_instant INTEGER NOT NULL DEFAULT 0,
+    supports_cargo INTEGER NOT NULL DEFAULT 1,
+    base_url TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS vendor_api_keys (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL REFERENCES provider_configs(provider) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    encrypted_key TEXT NOT NULL,
+    key_masked TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active'
+      CHECK (status IN ('active', 'disabled', 'invalid', 'cooldown')),
+    priority INTEGER NOT NULL DEFAULT 100,
+    daily_limit INTEGER NULL,
+    monthly_limit INTEGER NULL,
+    usage_today INTEGER NOT NULL DEFAULT 0,
+    usage_month INTEGER NOT NULL DEFAULT 0,
+    cooldown_until TEXT NULL,
+    last_used_at TEXT NULL,
+    last_error TEXT NULL,
+    last_error_at TEXT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS vendor_api_keys_provider_status_priority_idx
+    ON vendor_api_keys (provider, status, priority)`,
+  `CREATE TABLE IF NOT EXISTS client_api_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    rate_limit_per_min INTEGER NOT NULL DEFAULT 60,
+    allowed_providers_json TEXT NULL,
+    last_used_at TEXT NULL,
+    total_requests INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS client_api_keys_status_idx
+    ON client_api_keys (status)`,
+  `CREATE TABLE IF NOT EXISTS provinces (
+    code TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS regencies (
+    code TEXT PRIMARY KEY,
+    province_code TEXT NOT NULL REFERENCES provinces(code) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS regencies_province_code_idx
+    ON regencies (province_code)`,
+  `CREATE TABLE IF NOT EXISTS districts (
+    code TEXT PRIMARY KEY,
+    regency_code TEXT NOT NULL REFERENCES regencies(code) ON DELETE CASCADE,
+    province_code TEXT NOT NULL REFERENCES provinces(code) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    regency_name TEXT NOT NULL,
+    province_name TEXT NOT NULL,
+    postal_codes_json TEXT NOT NULL DEFAULT '[]',
+    latitude REAL NULL,
+    longitude REAL NULL,
+    search_text TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS districts_regency_code_idx
+    ON districts (regency_code)`,
+  `CREATE INDEX IF NOT EXISTS districts_province_code_idx
+    ON districts (province_code)`,
+  `CREATE VIRTUAL TABLE IF NOT EXISTS districts_fts USING fts5(
+    code UNINDEXED,
+    name,
+    regency_name,
+    province_name,
+    postal_codes,
+    tokenize='unicode61'
+  )`,
+  `CREATE TABLE IF NOT EXISTS district_postal_codes (
+    postal_code TEXT NOT NULL,
+    district_code TEXT NOT NULL REFERENCES districts(code) ON DELETE CASCADE,
+    PRIMARY KEY (postal_code, district_code)
+  )`,
+  `CREATE INDEX IF NOT EXISTS district_postal_codes_district_code_idx
+    ON district_postal_codes (district_code)`,
+  `CREATE TABLE IF NOT EXISTS location_vendor_mappings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    district_code TEXT NOT NULL REFERENCES districts(code) ON DELETE CASCADE,
+    provider TEXT NOT NULL REFERENCES provider_configs(provider) ON DELETE CASCADE,
+    vendor_location_id TEXT NOT NULL,
+    vendor_label TEXT NULL,
+    postal_code TEXT NULL,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    verified INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    UNIQUE (district_code, provider)
+  )`,
+  `CREATE INDEX IF NOT EXISTS location_vendor_mappings_provider_vendor_id_idx
+    ON location_vendor_mappings (provider, vendor_location_id)`,
+  `CREATE TABLE IF NOT EXISTS rate_cache (
+    cache_key TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS rate_cache_expires_at_idx
+    ON rate_cache (expires_at)`,
+  `CREATE TABLE IF NOT EXISTS request_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL,
+    client_key_id TEXT NULL REFERENCES client_api_keys(id) ON DELETE SET NULL,
+    endpoint TEXT NOT NULL,
+    origin_input TEXT NOT NULL,
+    destination_input TEXT NOT NULL,
+    weight_grams INTEGER NOT NULL,
+    requested_couriers_json TEXT NULL,
+    provider_used TEXT NULL,
+    vendor_key_id TEXT NULL REFERENCES vendor_api_keys(id) ON DELETE SET NULL,
+    cached INTEGER NOT NULL DEFAULT 0,
+    cache_layer TEXT NULL,
+    status_code INTEGER NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    rates_count INTEGER NOT NULL DEFAULT 0,
+    fallback_chain_json TEXT NOT NULL DEFAULT '[]',
+    error_message TEXT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS request_logs_created_at_idx
+    ON request_logs (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS request_logs_provider_created_at_idx
+    ON request_logs (provider_used, created_at DESC)`,
+];
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapProviderRow(row: Record<string, unknown>): ProviderConfig {
+  return {
+    provider: row.provider as ProviderId,
+    display_name: String(row.display_name),
+    enabled: Number(row.enabled) === 1,
+    priority: Number(row.priority),
+    rotation_strategy: row.rotation_strategy as RotationStrategy,
+    timeout_ms: Number(row.timeout_ms),
+    supports_instant: Number(row.supports_instant) === 1,
+    supports_cargo: Number(row.supports_cargo) === 1,
+    base_url: String(row.base_url),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function mapVendorKeyRow(row: Record<string, unknown>): VendorApiKey {
+  return {
+    id: String(row.id),
+    provider: row.provider as ProviderId,
+    label: String(row.label),
+    encrypted_key: String(row.encrypted_key),
+    key_masked: String(row.key_masked),
+    status: row.status as KeyStatus,
+    priority: Number(row.priority),
+    daily_limit: row.daily_limit !== null ? Number(row.daily_limit) : null,
+    monthly_limit: row.monthly_limit !== null ? Number(row.monthly_limit) : null,
+    usage_today: Number(row.usage_today ?? 0),
+    usage_month: Number(row.usage_month ?? 0),
+    cooldown_until: row.cooldown_until ? String(row.cooldown_until) : null,
+    last_used_at: row.last_used_at ? String(row.last_used_at) : null,
+    last_error: row.last_error ? String(row.last_error) : null,
+    last_error_at: row.last_error_at ? String(row.last_error_at) : null,
+    metadata: safeJsonParse(row.metadata_json, {}),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function mapClientKeyRow(row: Record<string, unknown>): ClientApiKey {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    key_prefix: String(row.key_prefix),
+    key_hash: String(row.key_hash),
+    status: row.status as "active" | "revoked",
+    rate_limit_per_min: Number(row.rate_limit_per_min),
+    allowed_providers: safeJsonParse<ProviderId[] | null>(
+      row.allowed_providers_json,
+      null
+    ),
+    last_used_at: row.last_used_at ? String(row.last_used_at) : null,
+    total_requests: Number(row.total_requests ?? 0),
+    created_by: row.created_by ? String(row.created_by) : null,
+    created_at: String(row.created_at),
+  };
+}
+
+function mapDistrictRow(row: Record<string, unknown>): District {
+  return {
+    code: String(row.code),
+    regency_code: String(row.regency_code),
+    province_code: String(row.province_code),
+    name: String(row.name),
+    regency_name: String(row.regency_name),
+    province_name: String(row.province_name),
+    postal_codes: safeJsonParse<string[]>(row.postal_codes_json, []),
+    latitude: row.latitude !== null ? Number(row.latitude) : null,
+    longitude: row.longitude !== null ? Number(row.longitude) : null,
+    search_text: String(row.search_text),
+  };
+}
+
+function mapMappingRow(row: Record<string, unknown>): LocationVendorMapping {
+  return {
+    id: Number(row.id),
+    district_code: String(row.district_code),
+    provider: row.provider as ProviderId,
+    vendor_location_id: String(row.vendor_location_id),
+    vendor_label: row.vendor_label ? String(row.vendor_label) : null,
+    postal_code: row.postal_code ? String(row.postal_code) : null,
+    confidence: Number(row.confidence ?? 1),
+    verified: Number(row.verified) === 1,
+    updated_at: String(row.updated_at),
+  };
+}
+
+function mapLogRow(row: Record<string, unknown>): RequestLog {
+  return {
+    id: Number(row.id),
+    request_id: String(row.request_id),
+    client_key_id: row.client_key_id ? String(row.client_key_id) : null,
+    endpoint: String(row.endpoint),
+    origin_input: String(row.origin_input),
+    destination_input: String(row.destination_input),
+    weight_grams: Number(row.weight_grams),
+    requested_couriers: safeJsonParse<string[] | null>(
+      row.requested_couriers_json,
+      null
+    ),
+    provider_used: row.provider_used
+      ? (String(row.provider_used) as ProviderId)
+      : null,
+    vendor_key_id: row.vendor_key_id ? String(row.vendor_key_id) : null,
+    cached: Number(row.cached) === 1,
+    cache_layer: row.cache_layer
+      ? (String(row.cache_layer) as CacheLayer)
+      : null,
+    status_code: Number(row.status_code),
+    latency_ms: Number(row.latency_ms),
+    rates_count: Number(row.rates_count ?? 0),
+    fallback_chain: safeJsonParse<FallbackAttempt[]>(
+      row.fallback_chain_json,
+      []
+    ),
+    error_message: row.error_message ? String(row.error_message) : null,
+    created_at: String(row.created_at),
+  };
+}
+
+function sanitizeFtsQuery(raw: string): string | null {
+  const tokens = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  if (tokens.length === 0) return null;
+  return tokens.map((t) => `${t}*`).join(" AND ");
+}
+
+export class TursoRepository implements Repository {
+  readonly backendName: "turso" | "libsql-local";
+  private readonly client: Client;
+  private readonly isLocalFile: boolean;
+  private readonly seedMockKeys: boolean;
+  private initPromise: Promise<void> | null = null;
+
+  constructor(options?: {
+    url?: string;
+    authToken?: string | null;
+    seedMockKeys?: boolean;
+  }) {
+    const cfg = getRuntimeConfig();
+    const url = options?.url ?? cfg.tursoUrl;
+    const authToken =
+      options?.authToken !== undefined ? options.authToken : cfg.tursoAuthToken;
+
+    const isRemote =
+      url.startsWith("libsql://") ||
+      url.startsWith("https://") ||
+      url.startsWith("http://");
+    this.isLocalFile = url.startsWith("file:");
+    this.backendName = isRemote ? "turso" : "libsql-local";
+    this.seedMockKeys =
+      options?.seedMockKeys ?? cfg.vendorMode === "mock";
+
+    if (this.isLocalFile) {
+      const filePath = url.slice(5);
+      const dir = path.dirname(path.resolve(process.cwd(), filePath));
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+    }
+
+    this.client = createClient({
+      url,
+      ...(authToken ? { authToken } : {}),
+    });
+  }
+
+  async ensureInitialized(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = this.initialize().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    return this.initPromise;
+  }
+
+  private async initialize(): Promise<void> {
+    if (this.isLocalFile) {
+      await this.client.execute("PRAGMA journal_mode = WAL");
+      await this.client.execute("PRAGMA busy_timeout = 5000");
+    }
+    await this.client.execute("PRAGMA foreign_keys = ON");
+
+    for (const stmt of SCHEMA_STATEMENTS) {
+      await this.client.execute(stmt);
+    }
+
+    const now = new Date().toISOString();
+
+    await this.client.execute({
+      sql: `INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('cache_epoch', '1', ?)`,
+      args: [now],
+    });
+
+    // Seed default provider configs if missing
+    const defaultProviders: Array<{
+      provider: ProviderId;
+      display_name: string;
+      priority: number;
+      supports_instant: number;
+      base_url: string;
+    }> = [
+      {
+        provider: "rajaongkir",
+        display_name: "RajaOngkir (Komerce V2)",
+        priority: 1,
+        supports_instant: 0,
+        base_url: "https://rajaongkir.komerce.id/api/v1",
+      },
+      {
+        provider: "biteship",
+        display_name: "Biteship V1",
+        priority: 2,
+        supports_instant: 1,
+        base_url: "https://api.biteship.com/v1",
+      },
+      {
+        provider: "apicoid",
+        display_name: "api.co.id V2",
+        priority: 3,
+        supports_instant: 0,
+        base_url: "https://use.api.co.id",
+      },
+    ];
+
+    for (const p of defaultProviders) {
+      await this.client.execute({
+        sql: `INSERT OR IGNORE INTO provider_configs
+          (provider, display_name, enabled, priority, rotation_strategy, timeout_ms, supports_instant, supports_cargo, base_url, updated_at)
+          VALUES (?, ?, 1, ?, 'round_robin', 5000, ?, 1, ?, ?)`,
+        args: [
+          p.provider,
+          p.display_name,
+          p.priority,
+          p.supports_instant,
+          p.base_url,
+          now,
+        ],
+      });
+    }
+
+    // Seed demo client key if table is empty
+    const clientCountRs = await this.client.execute(
+      "SELECT COUNT(*) AS cnt FROM client_api_keys"
+    );
+    if (Number(clientCountRs.rows[0]?.cnt ?? 0) === 0) {
+      await this.client.execute({
+        sql: `INSERT INTO client_api_keys (id, name, key_prefix, key_hash, status, rate_limit_per_min, allowed_providers_json, total_requests, created_at)
+              VALUES (?, ?, ?, ?, 'active', 120, NULL, 0, ?)`,
+        args: [
+          crypto.randomUUID(),
+          "Local Demo Storefront",
+          DEMO_CLIENT_API_KEY.slice(0, 16),
+          hashApiKey(DEMO_CLIENT_API_KEY),
+          now,
+        ],
+      });
+    }
+
+    // Seed mock vendor keys only in mock mode when pool is empty
+    if (this.seedMockKeys) {
+      const vkCountRs = await this.client.execute(
+        "SELECT COUNT(*) AS cnt FROM vendor_api_keys"
+      );
+      if (Number(vkCountRs.rows[0]?.cnt ?? 0) === 0) {
+        const mockSeeds: Array<{
+          provider: ProviderId;
+          label: string;
+          rawKey: string;
+          priority: number;
+          dailyLimit: number;
+        }> = [
+          {
+            provider: "rajaongkir",
+            label: "RajaOngkir Primary #1",
+            rawKey: "rk_mock_primary_key_001_alpha",
+            priority: 1,
+            dailyLimit: 1000,
+          },
+          {
+            provider: "rajaongkir",
+            label: "RajaOngkir Backup #2",
+            rawKey: "rk_mock_backup_key_002_beta",
+            priority: 2,
+            dailyLimit: 1000,
+          },
+          {
+            provider: "biteship",
+            label: "Biteship Primary #1",
+            rawKey: "biteship_mock_primary_001_alpha",
+            priority: 1,
+            dailyLimit: 2000,
+          },
+          {
+            provider: "biteship",
+            label: "Biteship Backup #2",
+            rawKey: "biteship_mock_backup_002_beta",
+            priority: 2,
+            dailyLimit: 2000,
+          },
+          {
+            provider: "apicoid",
+            label: "api.co.id Primary #1",
+            rawKey: "apicoid_mock_primary_001_alpha",
+            priority: 1,
+            dailyLimit: 5000,
+          },
+          {
+            provider: "apicoid",
+            label: "api.co.id Backup #2",
+            rawKey: "apicoid_mock_backup_002_beta",
+            priority: 2,
+            dailyLimit: 5000,
+          },
+        ];
+
+        const stmts: InStatement[] = mockSeeds.map((k) => ({
+          sql: `INSERT INTO vendor_api_keys
+            (id, provider, label, encrypted_key, key_masked, status, priority, daily_limit, monthly_limit, usage_today, usage_month, metadata_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL, 0, 0, '{"mock_behavior":"default"}', ?, ?)`,
+          args: [
+            crypto.randomUUID(),
+            k.provider,
+            k.label,
+            encryptSecret(k.rawKey),
+            maskSecret(k.rawKey),
+            k.priority,
+            k.dailyLimit,
+            now,
+            now,
+          ],
+        }));
+        await this.client.batch(stmts, "write");
+      }
+    }
+
+    // Seed starter Indonesian locations (including all 27 Banyumas districts) if empty
+    const distCountRs = await this.client.execute(
+      "SELECT COUNT(*) AS cnt FROM districts"
+    );
+    if (Number(distCountRs.rows[0]?.cnt ?? 0) === 0) {
+      const provinceMap = new Map(SEED_PROVINCES.map((p) => [p.code, p.name]));
+      const regencyMap = new Map(SEED_REGENCIES.map((r) => [r.code, r.name]));
+      const districts: District[] = SEED_DISTRICTS.map((d) => {
+        const regencyName = regencyMap.get(d.regency_code) ?? "";
+        const provinceName = provinceMap.get(d.province_code) ?? "";
+        return {
+          code: d.code,
+          regency_code: d.regency_code,
+          province_code: d.province_code,
+          name: d.name,
+          regency_name: regencyName,
+          province_name: provinceName,
+          postal_codes: d.postal_codes,
+          latitude: d.latitude,
+          longitude: d.longitude,
+          search_text: `${d.name} ${regencyName} ${provinceName} ${d.code} ${d.postal_codes.join(" ")}`.toLowerCase(),
+        };
+      });
+
+      await this.upsertLocationsBatchInternal({
+        provinces: SEED_PROVINCES,
+        regencies: SEED_REGENCIES,
+        districts,
+      });
+    }
+  }
+
+  private async upsertLocationsBatchInternal(data: {
+    provinces?: Province[];
+    regencies?: Regency[];
+    districts?: District[];
+  }): Promise<void> {
+    const stmts: InStatement[] = [];
+
+    for (const p of data.provinces ?? []) {
+      stmts.push({
+        sql: `INSERT INTO provinces (code, name) VALUES (?, ?)
+              ON CONFLICT(code) DO UPDATE SET name = excluded.name`,
+        args: [p.code, p.name],
+      });
+    }
+
+    for (const r of data.regencies ?? []) {
+      stmts.push({
+        sql: `INSERT INTO regencies (code, province_code, name, type) VALUES (?, ?, ?, ?)
+              ON CONFLICT(code) DO UPDATE SET province_code = excluded.province_code, name = excluded.name, type = excluded.type`,
+        args: [r.code, r.province_code, r.name, r.type],
+      });
+    }
+
+    for (const d of data.districts ?? []) {
+      stmts.push({
+        sql: `INSERT INTO districts
+          (code, regency_code, province_code, name, regency_name, province_name, postal_codes_json, latitude, longitude, search_text)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(code) DO UPDATE SET
+            regency_code = excluded.regency_code,
+            province_code = excluded.province_code,
+            name = excluded.name,
+            regency_name = excluded.regency_name,
+            province_name = excluded.province_name,
+            postal_codes_json = excluded.postal_codes_json,
+            latitude = excluded.latitude,
+            longitude = excluded.longitude,
+            search_text = excluded.search_text`,
+        args: [
+          d.code,
+          d.regency_code,
+          d.province_code,
+          d.name,
+          d.regency_name,
+          d.province_name,
+          JSON.stringify(d.postal_codes),
+          d.latitude,
+          d.longitude,
+          d.search_text,
+        ],
+      });
+      stmts.push({
+        sql: `DELETE FROM districts_fts WHERE code = ?`,
+        args: [d.code],
+      });
+      stmts.push({
+        sql: `INSERT INTO districts_fts (code, name, regency_name, province_name, postal_codes)
+              VALUES (?, ?, ?, ?, ?)`,
+        args: [
+          d.code,
+          d.name,
+          d.regency_name,
+          d.province_name,
+          d.postal_codes.join(" "),
+        ],
+      });
+      for (const pc of d.postal_codes) {
+        stmts.push({
+          sql: `INSERT OR IGNORE INTO district_postal_codes (postal_code, district_code) VALUES (?, ?)`,
+          args: [pc, d.code],
+        });
+      }
+    }
+
+    // Batch in chunks of 400 statements
+    for (let i = 0; i < stmts.length; i += 400) {
+      await this.client.batch(stmts.slice(i, i + 400), "write");
+    }
+  }
+
+  async upsertLocationsBatch(data: {
+    provinces?: Province[];
+    regencies?: Regency[];
+    districts?: District[];
+  }): Promise<void> {
+    await this.ensureInitialized();
+    await this.upsertLocationsBatchInternal(data);
+  }
+
+  // App Settings & Cache Epoch -----------------------------------------------
+  async getCacheEpoch(): Promise<string> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute(
+      `SELECT value FROM app_settings WHERE key = 'cache_epoch'`
+    );
+    return rs.rows[0]?.value ? String(rs.rows[0].value) : "1";
+  }
+
+  async bumpCacheEpoch(): Promise<string> {
+    await this.ensureInitialized();
+    const current = Number.parseInt(await this.getCacheEpoch(), 10) || 1;
+    const next = String(current + 1);
+    const now = new Date().toISOString();
+    await this.client.execute({
+      sql: `INSERT INTO app_settings (key, value, updated_at) VALUES ('cache_epoch', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      args: [next, now],
+    });
+    return next;
+  }
+
+  // Providers ----------------------------------------------------------------
+  async listProviderConfigs(): Promise<ProviderConfig[]> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute(
+      `SELECT * FROM provider_configs ORDER BY priority ASC`
+    );
+    return rs.rows.map((r) => mapProviderRow(r as Record<string, unknown>));
+  }
+
+  async getProviderConfig(
+    provider: ProviderId
+  ): Promise<ProviderConfig | null> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `SELECT * FROM provider_configs WHERE provider = ?`,
+      args: [provider],
+    });
+    return rs.rows[0]
+      ? mapProviderRow(rs.rows[0] as Record<string, unknown>)
+      : null;
+  }
+
+  async updateProviderConfig(
+    provider: ProviderId,
+    input: UpdateProviderConfigInput
+  ): Promise<ProviderConfig> {
+    await this.ensureInitialized();
+    const current = await this.getProviderConfig(provider);
+    if (!current) {
+      throw new Error(`Provider config not found: ${provider}`);
+    }
+    const updated: ProviderConfig = {
+      ...current,
+      ...input,
+      updated_at: new Date().toISOString(),
+    };
+    await this.client.execute({
+      sql: `UPDATE provider_configs
+            SET enabled = ?, priority = ?, rotation_strategy = ?, timeout_ms = ?, updated_at = ?
+            WHERE provider = ?`,
+      args: [
+        updated.enabled ? 1 : 0,
+        updated.priority,
+        updated.rotation_strategy,
+        updated.timeout_ms,
+        updated.updated_at,
+        provider,
+      ],
+    });
+    return updated;
+  }
+
+  async reorderProviders(
+    orderedProviders: ProviderId[]
+  ): Promise<ProviderConfig[]> {
+    await this.ensureInitialized();
+    const now = new Date().toISOString();
+    const stmts: InStatement[] = [];
+    orderedProviders.forEach((p, idx) => {
+      stmts.push({
+        sql: `UPDATE provider_configs SET priority = ?, updated_at = ? WHERE provider = ?`,
+        args: [100 + idx, now, p],
+      });
+    });
+    orderedProviders.forEach((p, idx) => {
+      stmts.push({
+        sql: `UPDATE provider_configs SET priority = ?, updated_at = ? WHERE provider = ?`,
+        args: [idx + 1, now, p],
+      });
+    });
+    await this.client.batch(stmts, "write");
+    return this.listProviderConfigs();
+  }
+
+  // Vendor API Keys ----------------------------------------------------------
+  async listVendorKeys(provider?: ProviderId): Promise<VendorApiKey[]> {
+    await this.ensureInitialized();
+    const rs = provider
+      ? await this.client.execute({
+          sql: `SELECT * FROM vendor_api_keys WHERE provider = ? ORDER BY priority ASC, created_at ASC`,
+          args: [provider],
+        })
+      : await this.client.execute(
+          `SELECT * FROM vendor_api_keys ORDER BY priority ASC, created_at ASC`
+        );
+    return rs.rows.map((r) => mapVendorKeyRow(r as Record<string, unknown>));
+  }
+
+  async getVendorKeyById(id: string): Promise<VendorApiKey | null> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `SELECT * FROM vendor_api_keys WHERE id = ?`,
+      args: [id],
+    });
+    return rs.rows[0]
+      ? mapVendorKeyRow(rs.rows[0] as Record<string, unknown>)
+      : null;
+  }
+
+  async createVendorKey(input: CreateVendorKeyInput): Promise<VendorApiKey> {
+    await this.ensureInitialized();
+    const now = new Date().toISOString();
+    const id = crypto.randomUUID();
+    const metadata = input.metadata ?? { mock_behavior: "default" };
+    await this.client.execute({
+      sql: `INSERT INTO vendor_api_keys
+        (id, provider, label, encrypted_key, key_masked, status, priority, daily_limit, monthly_limit, usage_today, usage_month, metadata_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, 0, 0, ?, ?, ?)`,
+      args: [
+        id,
+        input.provider,
+        input.label,
+        input.encrypted_key,
+        input.key_masked,
+        input.priority ?? 100,
+        input.daily_limit ?? null,
+        input.monthly_limit ?? null,
+        JSON.stringify(metadata),
+        now,
+        now,
+      ],
+    });
+    return (await this.getVendorKeyById(id))!;
+  }
+
+  async updateVendorKey(
+    id: string,
+    input: UpdateVendorKeyInput
+  ): Promise<VendorApiKey | null> {
+    await this.ensureInitialized();
+    const current = await this.getVendorKeyById(id);
+    if (!current) return null;
+
+    const merged: VendorApiKey = {
+      ...current,
+      ...input,
+      metadata: input.metadata
+        ? { ...current.metadata, ...input.metadata }
+        : current.metadata,
+      updated_at: new Date().toISOString(),
+    };
+
+    await this.client.execute({
+      sql: `UPDATE vendor_api_keys SET
+        label = ?, encrypted_key = ?, key_masked = ?, status = ?, priority = ?,
+        daily_limit = ?, monthly_limit = ?, usage_today = ?, usage_month = ?,
+        cooldown_until = ?, last_used_at = ?, last_error = ?, last_error_at = ?,
+        metadata_json = ?, updated_at = ?
+        WHERE id = ?`,
+      args: [
+        merged.label,
+        merged.encrypted_key,
+        merged.key_masked,
+        merged.status,
+        merged.priority,
+        merged.daily_limit,
+        merged.monthly_limit,
+        merged.usage_today,
+        merged.usage_month,
+        merged.cooldown_until,
+        merged.last_used_at,
+        merged.last_error,
+        merged.last_error_at,
+        JSON.stringify(merged.metadata),
+        merged.updated_at,
+        id,
+      ],
+    });
+
+    return merged;
+  }
+
+  async deleteVendorKey(id: string): Promise<boolean> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `DELETE FROM vendor_api_keys WHERE id = ?`,
+      args: [id],
+    });
+    return rs.rowsAffected > 0;
+  }
+
+  async incrementVendorKeyUsage(id: string): Promise<void> {
+    await this.ensureInitialized();
+    const now = new Date().toISOString();
+    await this.client.execute({
+      sql: `UPDATE vendor_api_keys
+            SET usage_today = usage_today + 1, usage_month = usage_month + 1, last_used_at = ?, updated_at = ?
+            WHERE id = ?`,
+      args: [now, now, id],
+    });
+  }
+
+  // Client API Keys ----------------------------------------------------------
+  async listClientKeys(): Promise<ClientApiKey[]> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute(
+      `SELECT * FROM client_api_keys ORDER BY created_at DESC`
+    );
+    return rs.rows.map((r) => mapClientKeyRow(r as Record<string, unknown>));
+  }
+
+  async findClientKeyByHash(keyHash: string): Promise<ClientApiKey | null> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `SELECT * FROM client_api_keys WHERE key_hash = ?`,
+      args: [keyHash],
+    });
+    return rs.rows[0]
+      ? mapClientKeyRow(rs.rows[0] as Record<string, unknown>)
+      : null;
+  }
+
+  async createClientKey(input: CreateClientKeyInput): Promise<ClientApiKey> {
+    await this.ensureInitialized();
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    await this.client.execute({
+      sql: `INSERT INTO client_api_keys
+        (id, name, key_prefix, key_hash, status, rate_limit_per_min, allowed_providers_json, total_requests, created_by, created_at)
+        VALUES (?, ?, ?, ?, 'active', ?, ?, 0, ?, ?)`,
+      args: [
+        id,
+        input.name,
+        input.key_prefix,
+        input.key_hash,
+        input.rate_limit_per_min ?? 60,
+        input.allowed_providers
+          ? JSON.stringify(input.allowed_providers)
+          : null,
+        input.created_by ?? null,
+        now,
+      ],
+    });
+    const rs = await this.client.execute({
+      sql: `SELECT * FROM client_api_keys WHERE id = ?`,
+      args: [id],
+    });
+    return mapClientKeyRow(rs.rows[0] as Record<string, unknown>);
+  }
+
+  async updateClientKey(
+    id: string,
+    input: UpdateClientKeyInput
+  ): Promise<ClientApiKey | null> {
+    await this.ensureInitialized();
+    const rs0 = await this.client.execute({
+      sql: `SELECT * FROM client_api_keys WHERE id = ?`,
+      args: [id],
+    });
+    if (!rs0.rows[0]) return null;
+    const current = mapClientKeyRow(rs0.rows[0] as Record<string, unknown>);
+    const merged: ClientApiKey = { ...current, ...input };
+
+    await this.client.execute({
+      sql: `UPDATE client_api_keys
+            SET name = ?, status = ?, rate_limit_per_min = ?, allowed_providers_json = ?
+            WHERE id = ?`,
+      args: [
+        merged.name,
+        merged.status,
+        merged.rate_limit_per_min,
+        merged.allowed_providers
+          ? JSON.stringify(merged.allowed_providers)
+          : null,
+        id,
+      ],
+    });
+    return merged;
+  }
+
+  async deleteClientKey(id: string): Promise<boolean> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `DELETE FROM client_api_keys WHERE id = ?`,
+      args: [id],
+    });
+    return rs.rowsAffected > 0;
+  }
+
+  async touchClientKeyUsage(id: string): Promise<void> {
+    await this.ensureInitialized();
+    await this.client.execute({
+      sql: `UPDATE client_api_keys SET total_requests = total_requests + 1, last_used_at = ? WHERE id = ?`,
+      args: [new Date().toISOString(), id],
+    });
+  }
+
+  // Master Locations (FTS5 + Indexes) ----------------------------------------
+  async searchLocations(query: string, limit = 15): Promise<District[]> {
+    await this.ensureInitialized();
+    const clean = query.trim();
+    if (!clean) return [];
+
+    // 1. Exact 6-digit Kemendagri district code
+    if (/^\d{6}$/.test(clean)) {
+      const exact = await this.getDistrictByCode(clean);
+      if (exact) return [exact];
+    }
+
+    // 2. Exact 5-digit postal code via indexed join table
+    if (/^\d{5}$/.test(clean)) {
+      const byPostal = await this.getDistrictsByPostalCode(clean);
+      if (byPostal.length > 0) return byPostal.slice(0, limit);
+    }
+
+    // 3. FTS5 search
+    const ftsQuery = sanitizeFtsQuery(clean);
+    if (ftsQuery) {
+      try {
+        const rs = await this.client.execute({
+          sql: `SELECT d.*
+                FROM districts_fts f
+                JOIN districts d ON d.code = f.code
+                WHERE districts_fts MATCH ?
+                ORDER BY rank, d.name ASC
+                LIMIT ?`,
+          args: [ftsQuery, limit],
+        });
+        if (rs.rows.length > 0) {
+          return rs.rows.map((r) => mapDistrictRow(r as Record<string, unknown>));
+        }
+      } catch {
+        // Fall through to LIKE query if FTS syntax cannot parse
+      }
+    }
+
+    // 4. Fallback LIKE search
+    const rs = await this.client.execute({
+      sql: `SELECT * FROM districts WHERE search_text LIKE ? ORDER BY name ASC LIMIT ?`,
+      args: [`%${clean.toLowerCase()}%`, limit],
+    });
+    return rs.rows.map((r) => mapDistrictRow(r as Record<string, unknown>));
+  }
+
+  async getDistrictByCode(code: string): Promise<District | null> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `SELECT * FROM districts WHERE code = ?`,
+      args: [code],
+    });
+    return rs.rows[0]
+      ? mapDistrictRow(rs.rows[0] as Record<string, unknown>)
+      : null;
+  }
+
+  async getDistrictsByPostalCode(postalCode: string): Promise<District[]> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `SELECT d.*
+            FROM district_postal_codes p
+            JOIN districts d ON d.code = p.district_code
+            WHERE p.postal_code = ?
+            ORDER BY d.name ASC`,
+      args: [postalCode],
+    });
+    return rs.rows.map((r) => mapDistrictRow(r as Record<string, unknown>));
+  }
+
+  async listProvinces(): Promise<Province[]> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute(
+      `SELECT code, name FROM provinces ORDER BY name ASC`
+    );
+    return rs.rows.map((r) => ({
+      code: String(r.code),
+      name: String(r.name),
+    }));
+  }
+
+  async listRegencies(provinceCode?: string): Promise<Regency[]> {
+    await this.ensureInitialized();
+    const rs = provinceCode
+      ? await this.client.execute({
+          sql: `SELECT code, province_code, name, type FROM regencies WHERE province_code = ? ORDER BY name ASC`,
+          args: [provinceCode],
+        })
+      : await this.client.execute(
+          `SELECT code, province_code, name, type FROM regencies ORDER BY name ASC`
+        );
+    return rs.rows.map((r) => ({
+      code: String(r.code),
+      province_code: String(r.province_code),
+      name: String(r.name),
+      type: String(r.type) as "kota" | "kabupaten",
+    }));
+  }
+
+  async listDistricts(regencyCode?: string): Promise<District[]> {
+    await this.ensureInitialized();
+    const rs = regencyCode
+      ? await this.client.execute({
+          sql: `SELECT * FROM districts WHERE regency_code = ? ORDER BY name ASC`,
+          args: [regencyCode],
+        })
+      : await this.client.execute(`SELECT * FROM districts ORDER BY name ASC`);
+    return rs.rows.map((r) => mapDistrictRow(r as Record<string, unknown>));
+  }
+
+  // Vendor Location Mappings -------------------------------------------------
+  async getVendorLocationMapping(
+    districtCode: string,
+    provider: ProviderId
+  ): Promise<LocationVendorMapping | null> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `SELECT * FROM location_vendor_mappings WHERE district_code = ? AND provider = ?`,
+      args: [districtCode, provider],
+    });
+    return rs.rows[0]
+      ? mapMappingRow(rs.rows[0] as Record<string, unknown>)
+      : null;
+  }
+
+  async upsertVendorLocationMapping(
+    mapping: Omit<LocationVendorMapping, "id" | "updated_at">
+  ): Promise<LocationVendorMapping> {
+    await this.ensureInitialized();
+    const now = new Date().toISOString();
+    await this.client.execute({
+      sql: `INSERT INTO location_vendor_mappings
+        (district_code, provider, vendor_location_id, vendor_label, postal_code, confidence, verified, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(district_code, provider) DO UPDATE SET
+          vendor_location_id = excluded.vendor_location_id,
+          vendor_label = excluded.vendor_label,
+          postal_code = excluded.postal_code,
+          confidence = excluded.confidence,
+          verified = excluded.verified,
+          updated_at = excluded.updated_at`,
+      args: [
+        mapping.district_code,
+        mapping.provider,
+        mapping.vendor_location_id,
+        mapping.vendor_label,
+        mapping.postal_code,
+        mapping.confidence,
+        mapping.verified ? 1 : 0,
+        now,
+      ],
+    });
+    return (await this.getVendorLocationMapping(
+      mapping.district_code,
+      mapping.provider
+    ))!;
+  }
+
+  async listVendorLocationMappings(
+    query?: string,
+    limit = 100
+  ): Promise<LocationVendorMapping[]> {
+    await this.ensureInitialized();
+    const q = query?.trim();
+    const rs = q
+      ? await this.client.execute({
+          sql: `SELECT * FROM location_vendor_mappings
+                WHERE district_code LIKE ? OR vendor_location_id LIKE ? OR vendor_label LIKE ? OR postal_code LIKE ?
+                ORDER BY updated_at DESC LIMIT ?`,
+          args: [`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, limit],
+        })
+      : await this.client.execute({
+          sql: `SELECT * FROM location_vendor_mappings ORDER BY updated_at DESC LIMIT ?`,
+          args: [limit],
+        });
+    return rs.rows.map((r) => mapMappingRow(r as Record<string, unknown>));
+  }
+
+  async deleteVendorLocationMapping(
+    districtCode: string,
+    provider: ProviderId
+  ): Promise<boolean> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `DELETE FROM location_vendor_mappings WHERE district_code = ? AND provider = ?`,
+      args: [districtCode, provider],
+    });
+    return rs.rowsAffected > 0;
+  }
+
+  // L2 Persistent Rate Cache -------------------------------------------------
+  async getL2RateCache(cacheKey: string): Promise<L2RateCacheEntry | null> {
+    await this.ensureInitialized();
+    const nowIso = new Date().toISOString();
+    const rs = await this.client.execute({
+      sql: `SELECT * FROM rate_cache WHERE cache_key = ? AND expires_at > ?`,
+      args: [cacheKey, nowIso],
+    });
+    const row = rs.rows[0];
+    if (!row) return null;
+    const payload = safeJsonParse<CachedRoutePayload | null>(
+      row.payload_json,
+      null
+    );
+    if (!payload) return null;
+    return {
+      cache_key: String(row.cache_key),
+      provider: String(row.provider) as ProviderId,
+      payload,
+      expires_at: String(row.expires_at),
+      created_at: String(row.created_at),
+    };
+  }
+
+  async setL2RateCache(
+    cacheKey: string,
+    provider: ProviderId,
+    payload: CachedRoutePayload,
+    ttlSec: number
+  ): Promise<void> {
+    await this.ensureInitialized();
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + ttlSec * 1000).toISOString();
+    await this.client.execute({
+      sql: `INSERT INTO rate_cache (cache_key, provider, payload_json, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+              provider = excluded.provider,
+              payload_json = excluded.payload_json,
+              expires_at = excluded.expires_at,
+              created_at = excluded.created_at`,
+      args: [
+        cacheKey,
+        provider,
+        JSON.stringify(payload),
+        expiresAt,
+        now.toISOString(),
+      ],
+    });
+  }
+
+  async purgeL2RateCache(): Promise<number> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute(`DELETE FROM rate_cache`);
+    return rs.rowsAffected;
+  }
+
+  async countL2RateCache(): Promise<number> {
+    await this.ensureInitialized();
+    const rs = await this.client.execute({
+      sql: `SELECT COUNT(*) AS cnt FROM rate_cache WHERE expires_at > ?`,
+      args: [new Date().toISOString()],
+    });
+    return Number(rs.rows[0]?.cnt ?? 0);
+  }
+
+  // Request Logs -------------------------------------------------------------
+  async appendRequestLog(
+    log: Omit<RequestLog, "id" | "created_at">
+  ): Promise<RequestLog> {
+    await this.ensureInitialized();
+    const now = new Date().toISOString();
+    const rs = await this.client.execute({
+      sql: `INSERT INTO request_logs
+        (request_id, client_key_id, endpoint, origin_input, destination_input, weight_grams, requested_couriers_json, provider_used, vendor_key_id, cached, cache_layer, status_code, latency_ms, rates_count, fallback_chain_json, error_message, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        log.request_id,
+        log.client_key_id,
+        log.endpoint,
+        log.origin_input,
+        log.destination_input,
+        log.weight_grams,
+        log.requested_couriers ? JSON.stringify(log.requested_couriers) : null,
+        log.provider_used,
+        log.vendor_key_id,
+        log.cached ? 1 : 0,
+        log.cache_layer ?? null,
+        log.status_code,
+        log.latency_ms,
+        log.rates_count,
+        JSON.stringify(log.fallback_chain),
+        log.error_message,
+        now,
+      ],
+    });
+
+    return {
+      ...log,
+      id: rs.lastInsertRowid ? Number(rs.lastInsertRowid) : undefined,
+      created_at: now,
+    };
+  }
+
+  async listRequestLogs(filter?: LogQueryFilter): Promise<RequestLog[]> {
+    await this.ensureInitialized();
+    const conditions: string[] = [];
+    const args: Array<string | number> = [];
+
+    if (filter?.provider) {
+      conditions.push("provider_used = ?");
+      args.push(filter.provider);
+    }
+    if (filter?.cached !== undefined) {
+      conditions.push("cached = ?");
+      args.push(filter.cached ? 1 : 0);
+    }
+    if (filter?.status === "success") {
+      conditions.push("status_code >= 200 AND status_code < 400");
+    } else if (filter?.status === "error") {
+      conditions.push("status_code >= 400");
+    }
+
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const limit = filter?.limit ?? 50;
+    const offset = filter?.offset ?? 0;
+
+    const rs = await this.client.execute({
+      sql: `SELECT * FROM request_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`,
+      args: [...args, limit, offset],
+    });
+    return rs.rows.map((r) => mapLogRow(r as Record<string, unknown>));
+  }
+
+  async getOverviewStats(): Promise<OverviewStats> {
+    await this.ensureInitialized();
+    const [logs, l2Count] = await Promise.all([
+      this.listRequestLogs({ limit: 500 }),
+      this.countL2RateCache(),
+    ]);
+    const total = logs.length;
+    if (total === 0) {
+      return {
+        total_requests: 0,
+        cache_hits: 0,
+        l1_hits: 0,
+        l2_hits: 0,
+        cache_hit_rate: 0,
+        avg_latency_ms: 0,
+        failover_count: 0,
+        error_count: 0,
+        l2_entries_count: l2Count,
+      };
+    }
+
+    let cacheHits = 0;
+    let l1Hits = 0;
+    let l2Hits = 0;
+    let totalLatency = 0;
+    let failovers = 0;
+    let errors = 0;
+
+    for (const l of logs) {
+      if (l.cached) {
+        cacheHits += 1;
+        if (l.cache_layer === "l2") l2Hits += 1;
+        else l1Hits += 1;
+      }
+      totalLatency += l.latency_ms;
+      if (l.status_code >= 400) errors += 1;
+      if (
+        l.fallback_chain.some((a) => a.status === "error") &&
+        l.status_code < 400
+      ) {
+        failovers += 1;
+      }
+    }
+
+    return {
+      total_requests: total,
+      cache_hits: cacheHits,
+      l1_hits: l1Hits,
+      l2_hits: l2Hits,
+      cache_hit_rate: Number(((cacheHits / total) * 100).toFixed(1)),
+      avg_latency_ms: Math.round(totalLatency / total),
+      failover_count: failovers,
+      error_count: errors,
+      l2_entries_count: l2Count,
+    };
+  }
+}
