@@ -57,6 +57,8 @@ async function runE2E() {
       TURSO_AUTH_TOKEN: "",
       CACHE_BACKEND: "memory",
       VENDOR_MODE: "mock",
+      OPENRESI_BASE_URL: "",
+      OPENRESI_API_KEY: "",
       ADMIN_EMAIL: "admin@ongkirproxy.local",
       ADMIN_PASSWORD: "admin123456",
     },
@@ -79,7 +81,7 @@ async function runE2E() {
     const healthJson = await healthRes.json();
     assert.equal(healthJson.status, "ok");
     assert.equal(healthJson.runtime.storage_backend, "libsql-local");
-    assert.equal(healthJson.providers.length, 3);
+    assert.equal(healthJson.providers.length, 4);
 
     const openApiRes = await fetch(`${BASE_URL}/api/openapi.json`);
     assert.equal(openApiRes.status, 200);

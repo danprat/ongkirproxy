@@ -373,3 +373,68 @@ export function normalizeApicoidRates(
     })
     .filter((r): r is NormalizedRate => r !== null);
 }
+
+export interface OpenResiRawService {
+  courier?: string;
+  courierCode?: string;
+  service?: string;
+  type?: string;
+  name?: string;
+  cost?: number;
+  tariff?: number;
+  formattedCost?: string;
+  etd?: string;
+  description?: string;
+  isCod?: boolean;
+  is_cod?: boolean;
+}
+
+/**
+ * Normalize OpenResi service cost items and strip hardcoded estimate couriers (ninja).
+ */
+export function normalizeOpenResiRates(
+  items: OpenResiRawService[]
+): NormalizedRate[] {
+  return items
+    .map((item) => {
+      const cost = Number(item.cost ?? item.tariff ?? 0);
+      if (!Number.isFinite(cost) || cost <= 0) return null;
+
+      const courierCode = normalizeCourierCode(
+        item.courierCode ?? item.courier ?? "unknown"
+      );
+      if (courierCode === "ninja") {
+        return null;
+      }
+
+      const rawType = (item.type ?? "").trim();
+      const serviceCode = (
+        rawType && !/^\d+$/.test(rawType)
+          ? rawType
+          : (item.service ?? item.name ?? "REG").trim()
+      ).toUpperCase();
+
+      const serviceName = (item.name ?? item.service ?? serviceCode).trim();
+      const description = (item.description ?? serviceName).trim();
+
+      return {
+        courier_code: courierCode,
+        courier_name: getCourierName(courierCode, item.courier),
+        service_code: serviceCode,
+        service_name: serviceName,
+        service_type: classifyServiceType(
+          courierCode,
+          serviceCode,
+          `${item.service ?? ""} ${item.name ?? ""} ${item.description ?? ""}`
+        ),
+        description,
+        price: Math.round(cost),
+        currency: "IDR" as const,
+        etd: parseEtd(item.etd),
+        cod_available: Boolean(item.isCod ?? item.is_cod),
+        insurance_available: false,
+        insurance_fee: null as number | null,
+      };
+    })
+    .filter((r): r is NormalizedRate => r !== null);
+}

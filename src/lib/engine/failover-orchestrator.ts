@@ -6,7 +6,7 @@ import {
   type CacheClient,
 } from "../cache";
 import { getRuntimeConfig } from "../config";
-import { decryptSecret } from "../crypto";
+import { decryptSecret, maskSecret } from "../crypto";
 import {
   LocationResolutionError,
   resolveCanonicalLocation,
@@ -26,14 +26,22 @@ import type {
   RateRequestInput,
   ServiceType,
   UnifiedRatesResponse,
+  VendorApiKey,
 } from "../types/domain";
 import {
+  OPENRESI_SUPPORTED_SET,
   VendorAdapterError,
   getVendorAdapter,
   includesInstantCourier,
   isInstantOnlyRequest,
   normalizeCourierCode,
 } from "../vendors";
+import {
+  getProviderCircuitState,
+  isCircuitTripError,
+  recordProviderCircuitFailure,
+  recordProviderCircuitSuccess,
+} from "./circuit-breaker";
 import {
   recordKeyFailure,
   recordKeySuccess,
@@ -101,9 +109,11 @@ async function resolveCacheEpoch(
   return dbEpoch;
 }
 
+const OPENRESI_ENV_VIRTUAL_KEY_ID = "__openresi_env__";
+
 interface UpstreamFetchOutcome {
   payload: CachedRoutePayload;
-  vendorKeyId: string;
+  vendorKeyId: string | null;
   fallbackChain: FallbackAttempt[];
   raw?: unknown;
 }
@@ -388,13 +398,105 @@ export async function calculateUnifiedRates(
         break;
       }
 
+      if (providerCfg.provider === "openresi") {
+        if (!providerCfg.base_url?.trim()) {
+          fallbackChain.push({
+            provider: providerCfg.provider,
+            status: "skipped",
+            error_code: "NO_BASE_URL",
+            error_message: "OpenResi base_url is not configured",
+            latency_ms: 0,
+            action: "failover_next_vendor",
+          });
+          continue;
+        }
+
+        if (requestedCourierSet && requestedCourierSet.size > 0) {
+          const supportedCount = [...requestedCourierSet].filter((c) =>
+            OPENRESI_SUPPORTED_SET.has(c)
+          ).length;
+          if (
+            supportedCount === 0 ||
+            (requestedCourierSet.size <= 2 &&
+              supportedCount < requestedCourierSet.size)
+          ) {
+            fallbackChain.push({
+              provider: providerCfg.provider,
+              status: "skipped",
+              error_code: "COURIER_UNSUPPORTED",
+              error_message: `OpenResi does not cover requested courier(s): ${[...requestedCourierSet].join(", ")}`,
+              latency_ms: 0,
+              action: "skipped_unsupported_courier",
+            });
+            continue;
+          }
+        }
+
+        const checkCircuit =
+          !input.provider || input.allow_fallback !== false;
+        if (checkCircuit) {
+          const cb = await getProviderCircuitState("openresi", cache);
+          if (cb.open) {
+            fallbackChain.push({
+              provider: providerCfg.provider,
+              status: "skipped",
+              error_code: "CIRCUIT_OPEN",
+              error_message: `OpenResi circuit open (${cb.cooldown_ttl_sec}s remaining): ${cb.reason ?? "consecutive failures"}`,
+              latency_ms: 0,
+              action: "circuit_breaker_open",
+            });
+            continue;
+          }
+        }
+      }
+
       const vendorKeys = await repo.listVendorKeys(providerCfg.provider);
-      const { eligibleKeys, skippedReasons } = await selectCandidateKeys(
-        providerCfg,
-        vendorKeys,
-        cache,
-        repo
-      );
+      let eligibleKeys: VendorApiKey[];
+      let skippedReasons: Array<{
+        key_id: string;
+        key_label: string;
+        key_masked: string;
+        reason: string;
+      }>;
+
+      if (providerCfg.provider === "openresi" && vendorKeys.length === 0) {
+        eligibleKeys = [
+          {
+            id: OPENRESI_ENV_VIRTUAL_KEY_ID,
+            provider: "openresi",
+            label: cfg.openresiApiKey
+              ? "OpenResi Env Key"
+              : "OpenResi Keyless",
+            encrypted_key: "",
+            key_masked: cfg.openresiApiKey
+              ? maskSecret(cfg.openresiApiKey)
+              : "keyless",
+            status: "active",
+            priority: 1,
+            daily_limit: null,
+            monthly_limit: null,
+            usage_today: 0,
+            usage_month: 0,
+            cooldown_until: null,
+            last_used_at: null,
+            last_error: null,
+            last_error_at: null,
+            metadata: { mock_behavior: "default" },
+            created_at: providerCfg.updated_at,
+            updated_at: providerCfg.updated_at,
+          },
+        ];
+        skippedReasons = [];
+      } else {
+        const selected = await selectCandidateKeys(
+          providerCfg,
+          vendorKeys,
+          cache,
+          repo
+        );
+        eligibleKeys = selected.eligibleKeys;
+        skippedReasons = selected.skippedReasons;
+      }
 
       for (const skip of skippedReasons) {
         fallbackChain.push({
@@ -435,8 +537,11 @@ export async function calculateUnifiedRates(
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
 
+        const isVirtualKey = key.id === OPENRESI_ENV_VIRTUAL_KEY_ID;
         try {
-          const plaintextKey = decryptSecret(key.encrypted_key);
+          const plaintextKey = isVirtualKey
+            ? cfg.openresiApiKey ?? ""
+            : decryptSecret(key.encrypted_key);
           const adapter = getVendorAdapter(providerCfg.provider, {
             mockBehavior: key.metadata?.mock_behavior,
           });
@@ -494,6 +599,32 @@ export async function calculateUnifiedRates(
             requestedServiceSet
           );
 
+          if (providerCfg.provider === "openresi") {
+            const distinctCouriers = new Set(
+              unfilteredRates.map((r) => r.courier_code)
+            );
+            if (
+              requestedCourierSet &&
+              requestedCourierSet.size > 0 &&
+              requestedCourierSet.size <= 2
+            ) {
+              const missing = [...requestedCourierSet].filter(
+                (c) => !distinctCouriers.has(c)
+              );
+              if (missing.length > 0) {
+                throw new VendorAdapterError(
+                  "incomplete_rates",
+                  `OpenResi missing requested courier(s): ${missing.join(", ")}`
+                );
+              }
+            } else if (distinctCouriers.size < 3) {
+              throw new VendorAdapterError(
+                "incomplete_rates",
+                `OpenResi returned only ${distinctCouriers.size} courier(s) (${[...distinctCouriers].join(", ") || "none"}); minimum 3 required`
+              );
+            }
+          }
+
           if (matchingRates.length === 0) {
             throw new VendorAdapterError(
               "empty_rates",
@@ -504,7 +635,7 @@ export async function calculateUnifiedRates(
           const attemptLatency = Date.now() - attemptStart;
           fallbackChain.push({
             provider: providerCfg.provider,
-            key_id: key.id,
+            ...(isVirtualKey ? {} : { key_id: key.id }),
             key_label: key.label,
             key_masked: key.key_masked,
             status: "success",
@@ -512,7 +643,12 @@ export async function calculateUnifiedRates(
             latency_ms: attemptLatency,
           });
 
-          await recordKeySuccess(key, cache, repo);
+          if (!isVirtualKey) {
+            await recordKeySuccess(key, cache, repo);
+          }
+          if (providerCfg.provider === "openresi") {
+            await recordProviderCircuitSuccess("openresi", cache);
+          }
 
           const containsInstant = unfilteredRates.some(
             (r) => r.service_type === "instant" || r.service_type === "sameday"
@@ -564,7 +700,7 @@ export async function calculateUnifiedRates(
 
           return {
             payload: cachedPayload,
-            vendorKeyId: key.id,
+            vendorKeyId: isVirtualKey ? null : key.id,
             fallbackChain,
             raw: fetchResult.raw,
           };
@@ -582,10 +718,31 @@ export async function calculateUnifiedRates(
                   (rawErr as Error)?.message ?? "Unknown adapter error"
                 );
 
-          const action = await recordKeyFailure(key, err, cache, repo);
+          const isOpenResiServerFault =
+            providerCfg.provider === "openresi" &&
+            (err.kind === "timeout" ||
+              err.kind === "upstream_5xx" ||
+              err.kind === "network");
+
+          let action =
+            isVirtualKey || isOpenResiServerFault
+              ? "failover_next_vendor"
+              : await recordKeyFailure(key, err, cache, repo);
+
+          if (providerCfg.provider === "openresi" && isCircuitTripError(err)) {
+            const cbRes = await recordProviderCircuitFailure(
+              "openresi",
+              err.message,
+              cache
+            );
+            if (cbRes.openedNow) {
+              action = "circuit_breaker_tripped";
+            }
+          }
+
           fallbackChain.push({
             provider: providerCfg.provider,
-            key_id: key.id,
+            ...(isVirtualKey ? {} : { key_id: key.id }),
             key_label: key.label,
             key_masked: key.key_masked,
             status: "error",
@@ -596,7 +753,7 @@ export async function calculateUnifiedRates(
             action,
           });
 
-          if (!err.retryNextKey) {
+          if (!err.retryNextKey || isOpenResiServerFault) {
             break;
           }
         } finally {

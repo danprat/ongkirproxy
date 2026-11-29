@@ -13,6 +13,7 @@ export async function GET() {
       name: c.name,
       category: c.category,
       providers: {
+        openresi: Boolean(c.supports.openresi),
         rajaongkir: Boolean(c.supports.rajaongkir),
         biteship: Boolean(c.supports.biteship),
         apicoid: Boolean(c.supports.apicoid),

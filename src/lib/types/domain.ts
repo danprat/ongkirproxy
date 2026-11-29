@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const PROVIDERS = ["rajaongkir", "biteship", "apicoid"] as const;
+export const PROVIDERS = ["openresi", "rajaongkir", "biteship", "apicoid"] as const;
 export type ProviderId = (typeof PROVIDERS)[number];
 
 export const ROTATION_STRATEGIES = [
@@ -51,6 +51,18 @@ export interface ProviderConfig {
   supports_cargo: boolean;
   base_url: string;
   updated_at: string;
+}
+
+export interface ProviderCircuitState {
+  open: boolean;
+  cooldown_ttl_sec: number;
+  consecutive_failures: number;
+  reason: string | null;
+}
+
+export interface EnrichedProviderConfig extends ProviderConfig {
+  circuit_breaker?: ProviderCircuitState;
+  has_env_key?: boolean;
 }
 
 export interface VendorApiKey {

@@ -21,6 +21,10 @@ export interface RuntimeConfig {
   rateCacheTtlInstantSec: number;
   totalTimeoutBudgetMs: number;
   defaultVendorTimeoutMs: number;
+  openresiBaseUrl: string | null;
+  openresiApiKey: string | null;
+  openresiCircuitThreshold: number;
+  openresiCircuitCooldownSec: number;
 }
 
 const DEFAULT_DEV_ENCRYPTION_KEY =
@@ -106,6 +110,17 @@ export function getRuntimeConfig(): RuntimeConfig {
     defaultVendorTimeoutMs: parsePositiveInt(
       process.env.DEFAULT_VENDOR_TIMEOUT_MS,
       5000
+    ),
+    openresiBaseUrl:
+      process.env.OPENRESI_BASE_URL?.trim().replace(/\/+$/, "") || null,
+    openresiApiKey: process.env.OPENRESI_API_KEY?.trim() || null,
+    openresiCircuitThreshold: parsePositiveInt(
+      process.env.OPENRESI_CIRCUIT_THRESHOLD,
+      3
+    ),
+    openresiCircuitCooldownSec: parsePositiveInt(
+      process.env.OPENRESI_CIRCUIT_COOLDOWN_SEC,
+      300
     ),
   };
 }

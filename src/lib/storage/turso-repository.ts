@@ -46,7 +46,7 @@ const SCHEMA_STATEMENTS = [
     updated_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS provider_configs (
-    provider TEXT PRIMARY KEY CHECK (provider IN ('rajaongkir', 'biteship', 'apicoid')),
+    provider TEXT PRIMARY KEY CHECK (provider IN ('openresi', 'rajaongkir', 'biteship', 'apicoid')),
     display_name TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
     priority INTEGER NOT NULL UNIQUE CHECK (priority > 0),
@@ -389,56 +389,153 @@ export class TursoRepository implements Repository {
     }
 
     const now = new Date().toISOString();
+    const cfg = getRuntimeConfig();
+
+    // Auto-migrate pre-OpenResi provider_configs table CHECK constraint safely
+    const ddlRs = await this.client.execute(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'provider_configs'`
+    );
+    const existingDdl = String(ddlRs.rows[0]?.sql ?? "");
+    if (existingDdl && !existingDdl.includes("'openresi'")) {
+      await this.client.execute("PRAGMA foreign_keys = OFF");
+      try {
+        await this.client.execute("DROP TABLE IF EXISTS provider_configs_migrated");
+        await this.client.execute(
+          `CREATE TABLE provider_configs_migrated (
+            provider TEXT PRIMARY KEY CHECK (provider IN ('openresi', 'rajaongkir', 'biteship', 'apicoid')),
+            display_name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL UNIQUE CHECK (priority > 0),
+            rotation_strategy TEXT NOT NULL DEFAULT 'round_robin'
+              CHECK (rotation_strategy IN ('round_robin', 'priority', 'least_used')),
+            timeout_ms INTEGER NOT NULL DEFAULT 5000 CHECK (timeout_ms BETWEEN 500 AND 15000),
+            supports_instant INTEGER NOT NULL DEFAULT 0,
+            supports_cargo INTEGER NOT NULL DEFAULT 1,
+            base_url TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          )`
+        );
+        await this.client.execute(
+          `INSERT INTO provider_configs_migrated
+            (provider, display_name, enabled, priority, rotation_strategy, timeout_ms, supports_instant, supports_cargo, base_url, updated_at)
+           SELECT provider, display_name, enabled, priority, rotation_strategy, timeout_ms, supports_instant, supports_cargo, base_url, updated_at
+           FROM provider_configs`
+        );
+        await this.client.execute("DROP TABLE provider_configs");
+        await this.client.execute(
+          "ALTER TABLE provider_configs_migrated RENAME TO provider_configs"
+        );
+      } finally {
+        await this.client.execute("PRAGMA foreign_keys = ON");
+      }
+    }
 
     await this.client.execute({
       sql: `INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('cache_epoch', '1', ?)`,
       args: [now],
     });
 
-    // Seed default provider configs if missing
-    const defaultProviders: Array<{
-      provider: ProviderId;
-      display_name: string;
-      priority: number;
-      supports_instant: number;
-      base_url: string;
-    }> = [
-      {
-        provider: "rajaongkir",
-        display_name: "RajaOngkir (Komerce V2)",
-        priority: 1,
-        supports_instant: 0,
-        base_url: "https://rajaongkir.komerce.id/api/v1",
-      },
-      {
-        provider: "biteship",
-        display_name: "Biteship V1",
-        priority: 2,
-        supports_instant: 1,
-        base_url: "https://api.biteship.com/v1",
-      },
-      {
-        provider: "apicoid",
-        display_name: "api.co.id V2",
-        priority: 3,
-        supports_instant: 0,
-        base_url: "https://use.api.co.id",
-      },
-    ];
+    // Seed / migrate default provider configs safely without priority collisions
+    const existingProvidersRs = await this.client.execute(
+      "SELECT provider, base_url FROM provider_configs"
+    );
+    const existingCount = existingProvidersRs.rows.length;
+    const openresiRow = existingProvidersRs.rows.find(
+      (r) => String(r.provider) === "openresi"
+    );
+    const openresiEnabled = cfg.openresiBaseUrl ? 1 : 0;
+    const openresiBaseUrl = cfg.openresiBaseUrl ?? "";
 
-    for (const p of defaultProviders) {
-      await this.client.execute({
-        sql: `INSERT OR IGNORE INTO provider_configs
-          (provider, display_name, enabled, priority, rotation_strategy, timeout_ms, supports_instant, supports_cargo, base_url, updated_at)
-          VALUES (?, ?, 1, ?, 'round_robin', 5000, ?, 1, ?, ?)`,
-        args: [
-          p.provider,
-          p.display_name,
-          p.priority,
-          p.supports_instant,
-          p.base_url,
-          now,
+    if (existingCount === 0) {
+      const defaultProviders: Array<{
+        provider: ProviderId;
+        display_name: string;
+        enabled: number;
+        priority: number;
+        timeout_ms: number;
+        supports_instant: number;
+        base_url: string;
+      }> = [
+        {
+          provider: "openresi",
+          display_name: "OpenResi (Free Self-Hosted)",
+          enabled: openresiEnabled,
+          priority: 1,
+          timeout_ms: 5500,
+          supports_instant: 0,
+          base_url: openresiBaseUrl,
+        },
+        {
+          provider: "rajaongkir",
+          display_name: "RajaOngkir (Komerce V2)",
+          enabled: 1,
+          priority: 2,
+          timeout_ms: 5000,
+          supports_instant: 0,
+          base_url: "https://rajaongkir.komerce.id/api/v1",
+        },
+        {
+          provider: "biteship",
+          display_name: "Biteship V1",
+          enabled: 1,
+          priority: 3,
+          timeout_ms: 5000,
+          supports_instant: 1,
+          base_url: "https://api.biteship.com/v1",
+        },
+        {
+          provider: "apicoid",
+          display_name: "api.co.id V2",
+          enabled: 1,
+          priority: 4,
+          timeout_ms: 5000,
+          supports_instant: 0,
+          base_url: "https://use.api.co.id",
+        },
+      ];
+
+      for (const p of defaultProviders) {
+        await this.client.execute({
+          sql: `INSERT OR IGNORE INTO provider_configs
+            (provider, display_name, enabled, priority, rotation_strategy, timeout_ms, supports_instant, supports_cargo, base_url, updated_at)
+            VALUES (?, ?, ?, ?, 'round_robin', ?, ?, 1, ?, ?)`,
+          args: [
+            p.provider,
+            p.display_name,
+            p.enabled,
+            p.priority,
+            p.timeout_ms,
+            p.supports_instant,
+            p.base_url,
+            now,
+          ],
+        });
+      }
+    } else if (!openresiRow) {
+      // Shift existing priorities +1 safely via temporary offset to preserve UNIQUE(priority)
+      await this.client.batch(
+        [
+          {
+            sql: "UPDATE provider_configs SET priority = priority + 100, updated_at = ?",
+            args: [now],
+          },
+          {
+            sql: "UPDATE provider_configs SET priority = priority - 99, updated_at = ?",
+            args: [now],
+          },
+          {
+            sql: `INSERT INTO provider_configs
+              (provider, display_name, enabled, priority, rotation_strategy, timeout_ms, supports_instant, supports_cargo, base_url, updated_at)
+              VALUES ('openresi', 'OpenResi (Free Self-Hosted)', ?, 1, 'round_robin', 5500, 0, 1, ?, ?)`,
+            args: [openresiEnabled, openresiBaseUrl, now],
+          },
         ],
+        "write"
+      );
+    } else if (!String(openresiRow.base_url ?? "").trim() && cfg.openresiBaseUrl) {
+      await this.client.execute({
+        sql: `UPDATE provider_configs SET base_url = ?, enabled = 1, updated_at = ? WHERE provider = 'openresi'`,
+        args: [cfg.openresiBaseUrl, now],
       });
     }
 
@@ -718,13 +815,14 @@ export class TursoRepository implements Repository {
     };
     await this.client.execute({
       sql: `UPDATE provider_configs
-            SET enabled = ?, priority = ?, rotation_strategy = ?, timeout_ms = ?, updated_at = ?
+            SET enabled = ?, priority = ?, rotation_strategy = ?, timeout_ms = ?, base_url = ?, updated_at = ?
             WHERE provider = ?`,
       args: [
         updated.enabled ? 1 : 0,
         updated.priority,
         updated.rotation_strategy,
         updated.timeout_ms,
+        updated.base_url,
         updated.updated_at,
         provider,
       ],

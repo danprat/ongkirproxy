@@ -15,8 +15,8 @@ import {
   Settings2,
 } from "lucide-react";
 import type {
+  EnrichedProviderConfig,
   LocationVendorMapping,
-  ProviderConfig,
   PublicClientApiKey,
 } from "@/lib/types/domain";
 import { ClientKeysTab } from "./ClientKeysTab";
@@ -45,7 +45,7 @@ export function AdminShell({
 
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [vendorKeys, setVendorKeys] = useState<EnrichedVendorKey[]>([]);
-  const [providers, setProviders] = useState<ProviderConfig[]>([]);
+  const [providers, setProviders] = useState<EnrichedProviderConfig[]>([]);
   const [clientKeys, setClientKeys] = useState<PublicClientApiKey[]>([]);
   const [mappings, setMappings] = useState<LocationVendorMapping[]>([]);
 

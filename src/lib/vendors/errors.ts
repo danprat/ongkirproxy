@@ -6,6 +6,7 @@ export type VendorErrorKind =
   | "bad_request"
   | "location_not_found"
   | "empty_rates"
+  | "incomplete_rates"
   | "network";
 
 export class VendorAdapterError extends Error {
@@ -48,6 +49,7 @@ export class VendorAdapterError extends Error {
         break;
       case "location_not_found":
       case "empty_rates":
+      case "incomplete_rates":
       case "bad_request":
         this.retryNextKey = false;
         this.penalizeKey = false;

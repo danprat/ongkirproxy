@@ -4,6 +4,7 @@ import type { MockBehavior, ProviderId } from "../types/domain";
 import { ApicoidAdapter } from "./apicoid";
 import { BiteshipAdapter } from "./biteship";
 import { MockVendorAdapter } from "./mock-adapter";
+import { OpenResiAdapter } from "./openresi";
 import { RajaOngkirAdapter } from "./rajaongkir";
 import type { VendorAdapter } from "./types";
 
@@ -27,6 +28,8 @@ export function getVendorAdapter(
   }
 
   switch (provider) {
+    case "openresi":
+      return new OpenResiAdapter();
     case "rajaongkir":
       return new RajaOngkirAdapter();
     case "biteship":

@@ -126,6 +126,21 @@ async function main() {
     console.log(`Synced ${created.label} (${created.key_masked})`);
   }
 
+  const hasOpenResiUrl = Boolean(process.env.OPENRESI_BASE_URL?.trim());
+  const openresiKeyEnv = process.env.OPENRESI_API_KEY?.trim() ?? null;
+
+  if (openresiKeyEnv) {
+    const created = await repo.createVendorKey({
+      provider: "openresi",
+      label: "Live OpenResi #1",
+      encrypted_key: encryptSecret(openresiKeyEnv),
+      key_masked: maskSecret(openresiKeyEnv),
+      priority: 1,
+      metadata: { mock_behavior: "default" },
+    });
+    console.log(`Synced ${created.label} (${created.key_masked})`);
+  }
+
   // Carry over resolved location mappings from legacy JSON store
   for (const m of legacy?.location_vendor_mappings ?? []) {
     await repo.upsertVendorLocationMapping({
@@ -140,6 +155,12 @@ async function main() {
   }
 
   const hasRajaOngkir = preservedRajaOngkir.length > 0;
+  await repo.updateProviderConfig("openresi", {
+    enabled: hasOpenResiUrl,
+    base_url: process.env.OPENRESI_BASE_URL?.trim().replace(/\/+$/, "") || "",
+    rotation_strategy: "round_robin",
+    timeout_ms: 5500,
+  });
   await repo.updateProviderConfig("rajaongkir", {
     enabled: hasRajaOngkir,
     rotation_strategy: "round_robin",
@@ -157,14 +178,24 @@ async function main() {
   });
 
   if (hasRajaOngkir) {
-    await repo.reorderProviders(["rajaongkir", "apicoid", "biteship"]);
+    await repo.reorderProviders([
+      "openresi",
+      "rajaongkir",
+      "apicoid",
+      "biteship",
+    ]);
     console.log(
-      "Provider priority set to: 1. rajaongkir (free tier first) -> 2. apicoid -> 3. biteship"
+      `Provider priority set to: 1. openresi (${hasOpenResiUrl ? "enabled" : "disabled"}) -> 2. rajaongkir -> 3. apicoid -> 4. biteship`
     );
   } else {
-    await repo.reorderProviders(["apicoid", "biteship", "rajaongkir"]);
+    await repo.reorderProviders([
+      "openresi",
+      "apicoid",
+      "biteship",
+      "rajaongkir",
+    ]);
     console.log(
-      "Provider priority set to: 1. apicoid -> 2. biteship -> 3. rajaongkir (disabled)"
+      `Provider priority set to: 1. openresi (${hasOpenResiUrl ? "enabled" : "disabled"}) -> 2. apicoid -> 3. biteship -> 4. rajaongkir (disabled)`
     );
   }
 }

@@ -48,6 +48,7 @@ export interface UpdateProviderConfigInput {
   priority?: number;
   rotation_strategy?: RotationStrategy;
   timeout_ms?: number;
+  base_url?: string;
 }
 
 export interface CreateClientKeyInput {

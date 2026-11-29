@@ -4,11 +4,14 @@ import { VendorAdapterError } from "./errors";
 import {
   normalizeApicoidRates,
   normalizeBiteshipRates,
+  normalizeOpenResiRates,
   normalizeRajaOngkirRates,
   type ApicoidRawRate,
   type BiteshipRawRate,
+  type OpenResiRawService,
   type RajaOngkirRawRate,
 } from "./normalizer";
+import { formatOpenResiLocation } from "./openresi";
 import type {
   VendorAdapter,
   VendorFetchContext,
@@ -147,6 +150,16 @@ export class MockVendorAdapter implements VendorAdapter {
       };
     }
 
+    if (this.provider === "openresi") {
+      const formatted = formatOpenResiLocation(district);
+      return {
+        vendorLocationId: formatted,
+        vendorLabel: formatted,
+        postalCode: district.postal_codes[0] ?? null,
+        confidence: 1,
+      };
+    }
+
     return {
       vendorLocationId: district.code,
       vendorLabel: `${district.name}, ${district.regency_name}`,
@@ -175,6 +188,70 @@ export class MockVendorAdapter implements VendorAdapter {
     const baseReg = Math.round((8000 + distanceKm * 18) * distanceFactor * kg);
     const estRange =
       distanceKm <= 50 ? "1-2" : distanceKm <= 300 ? "2-3" : "3-5";
+
+    if (this.provider === "openresi") {
+      const openresiServices: OpenResiRawService[] = [
+        {
+          courier: "JNE Express",
+          courierCode: "jne",
+          service: "REG",
+          type: "REG",
+          name: "JNE REG",
+          cost: baseReg,
+          etd: `${estRange} Hari`,
+          description: "Layanan JNE REG (CTC)",
+        },
+        {
+          courier: "J&T Express",
+          courierCode: "jnt",
+          service: "EZ",
+          type: "EZ",
+          name: "J&T Regular (EZ)",
+          cost: Math.round(baseReg * 1.01),
+          etd: `${estRange} hari`,
+          description: "Layanan Pengiriman Reguler J&T Express",
+        },
+        {
+          courier: "SiCepat Ekspres",
+          courierCode: "sicepat",
+          service: "REG",
+          type: "REG",
+          name: "SiCepat REG",
+          cost: Math.round(baseReg * 0.96),
+          etd: `${estRange} hari`,
+          description: "Layanan Reguler",
+          isCod: true,
+        },
+        {
+          courier: "TIKI",
+          courierCode: "tiki",
+          service: "ECO",
+          type: "ECO",
+          name: "ECONOMY SERVICE",
+          cost: Math.round(baseReg * 0.88),
+          etd: "3 hari",
+          description: "ECONOMY SERVICE",
+        },
+        {
+          courier: "Ninja Xpress",
+          courierCode: "ninja",
+          service: "Ninja Reguler (Standard)",
+          type: "REG",
+          name: "Ninja Reguler (Standard)",
+          cost: Math.round(18000 * kg),
+          etd: "2 - 3 hari",
+          description: "Hardcoded estimate (filtered out by normalizer)",
+        },
+      ];
+      return {
+        rates: normalizeOpenResiRates(openresiServices),
+        raw: {
+          success: true,
+          mock: true,
+          services: openresiServices,
+        },
+      };
+    }
 
     if (this.provider === "rajaongkir") {
       const rawData: RajaOngkirRawRate[] = [

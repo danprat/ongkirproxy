@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 
 CREATE TABLE IF NOT EXISTS provider_configs (
-  provider TEXT PRIMARY KEY CHECK (provider IN ('rajaongkir', 'biteship', 'apicoid')),
+  provider TEXT PRIMARY KEY CHECK (provider IN ('openresi', 'rajaongkir', 'biteship', 'apicoid')),
   display_name TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
   priority INTEGER NOT NULL UNIQUE CHECK (priority > 0),

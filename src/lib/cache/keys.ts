@@ -93,6 +93,14 @@ export const cacheKeys = {
     return `ongkir:cooldown:${provider}:${keyId}`;
   },
 
+  providerCircuitOpen(provider: ProviderId): string {
+    return `ongkir:cb:open:${provider}`;
+  },
+
+  providerCircuitFailures(provider: ProviderId): string {
+    return `ongkir:cb:fail:${provider}`;
+  },
+
   roundRobinCursor(provider: ProviderId): string {
     return `ongkir:rr:${provider}`;
   },

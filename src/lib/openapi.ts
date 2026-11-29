@@ -5,7 +5,7 @@ export function buildOpenApiSpec(serverUrl = "") {
       title: "OngkirProxy — Multi-Vendor Indonesia Shipping Rates API",
       version: "1.0.0",
       description:
-        "Unified shipping rate proxy API normalizing RajaOngkir (Komerce V2), Biteship V1, and api.co.id V2 with 2-level failover (multi-API key pool rotation + inter-vendor failover), Kemendagri canonical location resolution, and Upstash Redis caching.",
+        "Unified shipping rate proxy API normalizing OpenResi (optional Priority #1 free external HTTP adapter), RajaOngkir (Komerce V2), Biteship V1, and api.co.id V2 with 2-level failover (multi-API key pool rotation + circuit breaker + inter-vendor failover), Kemendagri canonical location resolution, and Turso + Upstash Redis smart caching.",
     },
     servers: [
       {
@@ -73,7 +73,7 @@ export function buildOpenApiSpec(serverUrl = "") {
             insurance: { type: "boolean", default: false },
             provider: {
               type: "string",
-              enum: ["rajaongkir", "biteship", "apicoid"],
+              enum: ["openresi", "rajaongkir", "biteship", "apicoid"],
               description: "Optional explicit vendor override (also accepted via x-provider header)",
             },
             allow_fallback: { type: "boolean", default: false },
@@ -122,7 +122,7 @@ export function buildOpenApiSpec(serverUrl = "") {
               name: "x-provider",
               in: "header",
               required: false,
-              schema: { type: "string", enum: ["rajaongkir", "biteship", "apicoid"] },
+              schema: { type: "string", enum: ["openresi", "rajaongkir", "biteship", "apicoid"] },
               description: "Optional vendor override header",
             },
           ],

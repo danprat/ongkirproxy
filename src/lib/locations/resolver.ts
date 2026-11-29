@@ -6,6 +6,7 @@ import type {
   ProviderId,
 } from "../types/domain";
 import { VendorAdapterError, type VendorAdapter } from "../vendors";
+import { formatOpenResiLocation } from "../vendors/openresi";
 
 export interface CanonicalLocationResult {
   district: District;
@@ -133,6 +134,14 @@ export async function resolveVendorLocationId(params: {
       "location_not_found",
       `Provider ${provider} requires district_code or postal_code`
     );
+  }
+
+  if (provider === "openresi") {
+    const postalCode = explicitPostalCode ?? district.postal_codes[0] ?? null;
+    return {
+      vendorLocationId: formatOpenResiLocation(district, postalCode),
+      postalCode,
+    };
   }
 
   if (provider === "apicoid") {

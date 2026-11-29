@@ -271,6 +271,7 @@ export function PlaygroundTab({ onExecuted }: { onExecuted: () => void }) {
               className="w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-white"
             >
               <option value="">Auto (Priority Failover)</option>
+              <option value="openresi">Force OpenResi (Free Self-Hosted)</option>
               <option value="rajaongkir">Force RajaOngkir V2</option>
               <option value="biteship">Force Biteship V1</option>
               <option value="apicoid">Force api.co.id V2</option>
