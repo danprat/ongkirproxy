@@ -19,7 +19,7 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "OngkirProxy — Multi-Vendor Indonesia Shipping Rate Gateway",
   description:
-    "Unified shipping cost proxy for RajaOngkir Komerce V2, Biteship V1, and api.co.id V2 with 2-level failover, multi-key rotation, and Redis caching.",
+    "Unified Indonesian shipping cost proxy normalizing OpenResi, RajaOngkir Komerce V2, api.co.id V2, and Biteship V1 with 2-level failover, Kepmendagri 2025 address resolution (7,285 districts & 83,762 villages), Turso DB, and Upstash Redis caching.",
 };
 
 export default function RootLayout({
