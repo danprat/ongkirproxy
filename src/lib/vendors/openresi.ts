@@ -20,15 +20,37 @@ interface OpenResiCostResponse {
 }
 
 /**
+ * Regencies whose name is absent from JNE/SiCepat web origin databases
+ * because shipments originate from their primary regional courier hub.
+ * Applied strictly to origin (never destination, which requires district precision).
+ */
+export const REGENCY_ORIGIN_HUB_MAP: Record<string, string> = {
+  "3302": "Purwokerto", // Kabupaten Banyumas
+  "3404": "Yogyakarta", // Kabupaten Sleman
+  "3401": "Yogyakarta", // Kabupaten Kulon Progo
+  "3403": "Yogyakarta", // Kabupaten Gunungkidul
+  "3217": "Bandung", // Kabupaten Bandung Barat
+  "1207": "Medan", // Kabupaten Deli Serdang
+  "1206": "Medan", // Kabupaten Karo
+  "5201": "Mataram", // Kabupaten Lombok Barat
+  "7102": "Manado", // Kabupaten Minahasa
+};
+
+/**
  * Format Kemendagri district metadata for OpenResi's smart location parser:
- * "{district}, {regency}, {province} ({postal_code})"
+ * "{district}, {regency_or_origin_hub}, {province} ({postal_code})"
  */
 export function formatOpenResiLocation(
   district: District,
-  explicitPostalCode?: string | null
+  explicitPostalCode?: string | null,
+  role: "origin" | "destination" = "destination"
 ): string {
   const postal = explicitPostalCode ?? district.postal_codes[0] ?? null;
-  const base = `${district.name}, ${district.regency_name}, ${district.province_name}`;
+  const cityPart =
+    role === "origin"
+      ? REGENCY_ORIGIN_HUB_MAP[district.regency_code] ?? district.regency_name
+      : district.regency_name;
+  const base = `${district.name}, ${cityPart}, ${district.province_name}`;
   return postal ? `${base} (${postal})` : base;
 }
 
@@ -74,11 +96,13 @@ export class OpenResiAdapter implements VendorAdapter {
 
     const origin = formatOpenResiLocation(
       ctx.originDistrict,
-      ctx.originPostalCode
+      ctx.originPostalCode,
+      "origin"
     );
     const destination = formatOpenResiLocation(
       ctx.destinationDistrict,
-      ctx.destinationPostalCode
+      ctx.destinationPostalCode,
+      "destination"
     );
     const weightKg = Math.max(
       1,

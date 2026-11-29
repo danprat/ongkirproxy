@@ -13,6 +13,7 @@ import {
 import { calculateUnifiedRates } from "@/lib/engine/failover-orchestrator";
 import { TursoRepository } from "@/lib/storage";
 import { normalizeOpenResiRates } from "@/lib/vendors/normalizer";
+import { formatOpenResiLocation } from "@/lib/vendors/openresi";
 
 interface StubControl {
   requests: Array<{
@@ -683,5 +684,27 @@ describe("OpenResi external provider integration", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("maps regency courier hubs (e.g. Banyumas -> Purwokerto) strictly for origin, preserving destination", () => {
+    const banyumas = {
+      code: "330211",
+      regency_code: "3302",
+      province_code: "33",
+      name: "Banyumas",
+      regency_name: "Kabupaten Banyumas",
+      province_name: "Jawa Tengah",
+      postal_codes: ["53192"],
+      latitude: -7.5162,
+      longitude: 109.2939,
+      search_text: "banyumas",
+    };
+
+    expect(formatOpenResiLocation(banyumas, "53192", "origin")).toBe(
+      "Banyumas, Purwokerto, Jawa Tengah (53192)"
+    );
+    expect(formatOpenResiLocation(banyumas, "53192", "destination")).toBe(
+      "Banyumas, Kabupaten Banyumas, Jawa Tengah (53192)"
+    );
   });
 });
