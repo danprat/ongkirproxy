@@ -243,13 +243,23 @@ function scoreVillageCandidate(
   return score;
 }
 
-async function resolveUnknownPostalViaOpenResi(
-  postalCode: string,
+export async function resolveViaOpenResiDirectory(
+  query: string,
   repo: Repository
-): Promise<{ district: District | null; labelHint: string | null }> {
+): Promise<{
+  district: District | null;
+  postalCode: string | null;
+  labelHint: string | null;
+  matchedVillage: string | null;
+}> {
   const cfg = getRuntimeConfig();
   if (!cfg.openresiBaseUrl) {
-    return { district: null, labelHint: null };
+    return {
+      district: null,
+      postalCode: null,
+      labelHint: null,
+      matchedVillage: null,
+    };
   }
 
   const controller = new AbortController();
@@ -261,22 +271,41 @@ async function resolveUnknownPostalViaOpenResi(
       headers.Authorization = `Bearer ${cfg.openresiApiKey}`;
     }
     const res = await fetch(
-      `${cfg.openresiBaseUrl}/api/locations?q=${encodeURIComponent(postalCode)}&limit=5`,
+      `${cfg.openresiBaseUrl}/api/locations?q=${encodeURIComponent(query)}&limit=5`,
       { headers, signal: controller.signal }
     );
-    if (!res.ok) return { district: null, labelHint: null };
+    if (!res.ok) {
+      return {
+        district: null,
+        postalCode: null,
+        labelHint: null,
+        matchedVillage: null,
+      };
+    }
     const json = (await res.json()) as {
       data?: Array<{
+        village?: string;
         district?: string;
         subdistrict?: string;
         city?: string;
         province?: string;
+        postal_code?: string;
+        zip_code?: string;
         label?: string;
       }>;
     };
     const first = json.data?.[0];
-    if (!first) return { district: null, labelHint: null };
+    if (!first) {
+      return {
+        district: null,
+        postalCode: null,
+        labelHint: null,
+        matchedVillage: null,
+      };
+    }
 
+    const postalCode = first.postal_code ?? first.zip_code ?? null;
+    const matchedVillage = first.village ?? first.subdistrict ?? null;
     const terms = [
       first.district ?? first.subdistrict ?? "",
       first.city ?? "",
@@ -290,16 +319,36 @@ async function resolveUnknownPostalViaOpenResi(
       if (matches.length > 0) {
         return {
           district: matches[0],
+          postalCode: postalCode ?? matches[0].postal_codes[0] ?? null,
           labelHint: first.label ?? terms,
+          matchedVillage,
+        };
+      }
+    }
+    if (postalCode && /^\d{5}$/.test(postalCode)) {
+      const byPostal = await repo.getDistrictsByPostalCode(postalCode);
+      if (byPostal.length > 0) {
+        return {
+          district: byPostal[0],
+          postalCode,
+          labelHint: first.label ?? (terms || null),
+          matchedVillage,
         };
       }
     }
     return {
       district: null,
+      postalCode,
       labelHint: first.label ?? (terms || null),
+      matchedVillage,
     };
   } catch {
-    return { district: null, labelHint: null };
+    return {
+      district: null,
+      postalCode: null,
+      labelHint: null,
+      matchedVillage: null,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -370,7 +419,7 @@ export async function resolveCanonicalLocation(
       return cachedUnknown;
     }
 
-    const fallback = await resolveUnknownPostalViaOpenResi(
+    const fallback = await resolveViaOpenResiDirectory(
       point.postal_code,
       repo
     );
@@ -575,7 +624,53 @@ export async function resolveCanonicalLocation(
       }
     }
 
-    // 4. Last resort: if postal_code was embedded in query, resolve via postal code
+    // 4. Degraded village fallback via OpenResi directory if primary TursoDB is degraded
+    if (repo.isDegraded?.()) {
+      const openresiQuery =
+        parsed.village ?? parsed.cleanedSegments[0] ?? parsed.rawText;
+      if (openresiQuery.length >= 3) {
+        const ext = await resolveViaOpenResiDirectory(openresiQuery, repo);
+        if (ext.district) {
+          const postalCode =
+            parsed.postalCode ??
+            ext.postalCode ??
+            ext.district.postal_codes[0] ??
+            null;
+          return {
+            district: ext.district,
+            postalCode,
+            matchedVillage: ext.matchedVillage,
+            latitude: point.latitude ?? ext.district.latitude,
+            longitude: point.longitude ?? ext.district.longitude,
+            warning: `Resolved "${parsed.rawText}" via degraded OpenResi fallback to Kec. ${ext.district.name}, ${ext.district.regency_name}.`,
+          };
+        }
+        if (ext.postalCode || ext.labelHint) {
+          const synthetic: District = {
+            code: "000000",
+            regency_code: "0000",
+            province_code: "00",
+            name: ext.labelHint ?? openresiQuery,
+            regency_name: "Indonesia",
+            province_name: "Indonesia",
+            postal_codes: ext.postalCode ? [ext.postalCode] : [],
+            latitude: point.latitude ?? null,
+            longitude: point.longitude ?? null,
+            search_text: parsed.rawText.toLowerCase(),
+          };
+          return {
+            district: synthetic,
+            postalCode: parsed.postalCode ?? ext.postalCode,
+            matchedVillage: ext.matchedVillage,
+            latitude: point.latitude ?? null,
+            longitude: point.longitude ?? null,
+            warning: `Degraded directory passthrough for "${parsed.rawText}" via OpenResi.`,
+          };
+        }
+      }
+    }
+
+    // 5. Last resort: if postal_code was embedded in query, resolve via postal code
     if (parsed.postalCode) {
       return resolveCanonicalLocation(
         { postal_code: parsed.postalCode, latitude: point.latitude, longitude: point.longitude },

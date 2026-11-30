@@ -1,3 +1,4 @@
+import { ResilientRepository } from "./resilient-repository";
 import { TursoRepository } from "./turso-repository";
 import type { Repository } from "./types";
 
@@ -9,7 +10,7 @@ export function getRepository(): Repository {
     return g[GLOBAL_REPO_KEY]!;
   }
 
-  const repo = new TursoRepository();
+  const repo = new ResilientRepository(new TursoRepository());
   g[GLOBAL_REPO_KEY] = repo;
   return repo;
 }
@@ -20,4 +21,5 @@ export type {
   OverviewStats,
   Repository,
 } from "./types";
+export { ResilientRepository } from "./resilient-repository";
 export { DEMO_CLIENT_API_KEY, TursoRepository } from "./turso-repository";

@@ -81,6 +81,17 @@ describe("TursoDB query-plan, cold-start, and caching optimizations", () => {
         expect(
           villageDetails.some((d) => /^SCAN (v|villages)\b/i.test(d))
         ).toBe(false);
+
+        const listPlan = await raw.execute({
+          sql: `EXPLAIN QUERY PLAN SELECT * FROM districts ORDER BY name ASC LIMIT 100 OFFSET 0`,
+        });
+        const listDetails = listPlan.rows.map((r) => String(r.detail));
+        expect(
+          listDetails.some((d) => d.includes("districts_name_idx"))
+        ).toBe(true);
+        expect(
+          listDetails.some((d) => d.includes("TEMP B-TREE FOR ORDER BY"))
+        ).toBe(false);
       } finally {
         raw.close();
       }

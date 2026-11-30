@@ -27,6 +27,13 @@ export interface RuntimeConfig {
   openresiCircuitCooldownSec: number;
   logRetentionDays: number;
   logMaxRows: number;
+  fallbackClientApiKeys: string[];
+  disableDemoFallback: boolean;
+  fallbackVendorKeys: {
+    rajaongkir: string[];
+    biteship: string[];
+    apicoid: string[];
+  };
 }
 
 const DEFAULT_DEV_ENCRYPTION_KEY =
@@ -38,6 +45,14 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseCsvList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 export function getRuntimeConfig(): RuntimeConfig {
@@ -128,5 +143,13 @@ export function getRuntimeConfig(): RuntimeConfig {
     ),
     logRetentionDays: parsePositiveInt(process.env.LOG_RETENTION_DAYS, 30),
     logMaxRows: parsePositiveInt(process.env.LOG_MAX_ROWS, 10000),
+    fallbackClientApiKeys: parseCsvList(process.env.FALLBACK_CLIENT_API_KEYS),
+    disableDemoFallback:
+      process.env.DISABLE_DEMO_FALLBACK?.trim().toLowerCase() === "true",
+    fallbackVendorKeys: {
+      rajaongkir: parseCsvList(process.env.FALLBACK_RAJAONGKIR_API_KEYS),
+      biteship: parseCsvList(process.env.FALLBACK_BITESHIP_API_KEYS),
+      apicoid: parseCsvList(process.env.FALLBACK_APICOID_API_KEYS),
+    },
   };
 }

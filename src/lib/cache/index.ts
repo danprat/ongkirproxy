@@ -26,6 +26,7 @@ export function getCacheClient(): CacheClient {
 export type { CacheClient, PipelineReadAndRateLimitResult } from "./types";
 export { cacheKeys, normalizeWeightBucket } from "./keys";
 export { MemoryCache } from "./memory-cache";
+export { UpstashCache } from "./upstash-cache";
 export {
   getCachedLocationData,
   clearWarmLocationCache,

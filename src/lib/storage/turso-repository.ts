@@ -40,7 +40,7 @@ import type {
 } from "./types";
 
 export const DEMO_CLIENT_API_KEY = "ongkir_test_demo_key_12345";
-export const CURRENT_SCHEMA_VERSION = "2026-04-v1";
+export const CURRENT_SCHEMA_VERSION = "2026-04-v2";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS app_settings (
@@ -127,6 +127,8 @@ const SCHEMA_STATEMENTS = [
     ON districts (regency_code)`,
   `CREATE INDEX IF NOT EXISTS districts_province_code_idx
     ON districts (province_code)`,
+  `CREATE INDEX IF NOT EXISTS districts_name_idx
+    ON districts (name)`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS districts_fts USING fts5(
     code UNINDEXED,
     name,

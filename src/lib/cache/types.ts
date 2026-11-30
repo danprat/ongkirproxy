@@ -18,4 +18,5 @@ export interface CacheClient {
     getKeys: string[]
   ): Promise<PipelineReadAndRateLimitResult>;
   ping(): Promise<boolean>;
+  isDegraded?: () => boolean;
 }

@@ -77,6 +77,9 @@ export interface CalculateRatesOptions {
   totalBudgetMs?: number;
 }
 
+const DEGRADED_MODE_WARNING =
+  "Service operating in degraded fallback mode (storage/cache quota or outage); live shipping rates remain active.";
+
 function buildInputLabel(point: RateRequestInput["origin"]): string {
   if (point.district_code) return `district:${point.district_code}`;
   if (point.postal_code) return `postal:${point.postal_code}`;
@@ -153,6 +156,9 @@ export async function calculateUnifiedRates(
 
   if (originResolved.warning) warnings.push(originResolved.warning);
   if (destResolved.warning) warnings.push(destResolved.warning);
+  if (repo.isDegraded?.() || cache.isDegraded?.()) {
+    warnings.push(DEGRADED_MODE_WARNING);
+  }
 
   // 2. Smart Cache Key Derivation (Unfiltered Regular Route + Weight Bucketing)
   const instantOnly = isInstantOnlyRequest(input.couriers);
@@ -883,7 +889,13 @@ export async function calculateUnifiedRates(
       latency_ms: totalLatency,
       fallback_chain: coalesced ? [] : outcome.fallbackChain,
       warnings: Array.from(
-        new Set([...outcome.payload.warnings, ...warnings])
+        new Set([
+          ...outcome.payload.warnings,
+          ...warnings,
+          ...(repo.isDegraded?.() || cache.isDegraded?.()
+            ? [DEGRADED_MODE_WARNING]
+            : []),
+        ])
       ),
     },
     data: {

@@ -57,13 +57,15 @@ export async function getCachedLocationData<T>(
   cache: CacheClient,
   loader: () => Promise<T>,
   options?: {
-    memTtlMs?: number;
-    l1TtlSec?: number;
+    memTtlMs?: number | (() => number);
+    l1TtlSec?: number | (() => number);
     cacheEmpty?: boolean;
   }
 ): Promise<T> {
-  const memTtlMs = options?.memTtlMs ?? DEFAULT_MEM_TTL_MS;
-  const l1TtlSec = options?.l1TtlSec ?? DEFAULT_L1_TTL_SEC;
+  const resolveNum = (
+    v: number | (() => number) | undefined,
+    fallback: number
+  ) => (typeof v === "function" ? v() : v ?? fallback);
   const cacheEmpty = options?.cacheEmpty ?? true;
 
   const warm = getWarmEntry<T>(key);
@@ -73,12 +75,14 @@ export async function getCachedLocationData<T>(
 
   const l1 = await cache.get<T>(key);
   if (l1 !== null) {
-    setWarmEntry(key, l1, memTtlMs);
+    setWarmEntry(key, l1, resolveNum(options?.memTtlMs, DEFAULT_MEM_TTL_MS));
     return l1;
   }
 
   const loaded = await loader();
   const isEmptyArray = Array.isArray(loaded) && loaded.length === 0;
+  const memTtlMs = resolveNum(options?.memTtlMs, DEFAULT_MEM_TTL_MS);
+  const l1TtlSec = resolveNum(options?.l1TtlSec, DEFAULT_L1_TTL_SEC);
 
   if (!isEmptyArray || cacheEmpty) {
     const effectiveL1Ttl = isEmptyArray

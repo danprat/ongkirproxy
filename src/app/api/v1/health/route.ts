@@ -16,6 +16,8 @@ export async function GET() {
     repo.listVendorKeys(),
     cache.ping(),
   ]);
+  const storageDegraded = Boolean(repo.isDegraded?.());
+  const cacheDegraded = Boolean(cache.isDegraded?.()) || !cacheOk;
 
   const vendorSummary = await Promise.all(
     providers.map(async (p) => {
@@ -55,11 +57,13 @@ export async function GET() {
 
   return NextResponse.json({
     success: true,
-    status: "ok",
+    status: storageDegraded || cacheDegraded ? "degraded" : "ok",
     timestamp: new Date().toISOString(),
     runtime: {
       storage_backend: repo.backendName,
+      storage_degraded: storageDegraded,
       cache_backend: cache.backendName,
+      cache_degraded: cacheDegraded,
       cache_reachable: cacheOk,
       vendor_mode: cfg.vendorMode,
       weight_bucket_mode: cfg.weightBucketMode,

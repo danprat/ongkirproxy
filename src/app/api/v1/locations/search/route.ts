@@ -5,6 +5,7 @@ import {
   extractClientApiKey,
 } from "@/lib/auth/client-auth";
 import { cacheKeys, getCacheClient, getCachedLocationData } from "@/lib/cache";
+import { resolveViaOpenResiDirectory } from "@/lib/locations/resolver";
 import { getRepository } from "@/lib/storage";
 
 export const runtime = "nodejs";
@@ -122,9 +123,41 @@ export async function GET(request: Request) {
         }
       }
 
+      if (rows.length === 0 && q.length >= 3 && repo.isDegraded?.()) {
+        const ext = await resolveViaOpenResiDirectory(q, repo);
+        if (ext.district) {
+          const prioritizedPostal = ext.postalCode
+            ? [
+                ext.postalCode,
+                ...ext.district.postal_codes.filter(
+                  (p) => p !== ext.postalCode
+                ),
+              ]
+            : ext.district.postal_codes;
+          rows.push({
+            district_code: ext.district.code,
+            district_name: ext.district.name,
+            regency_code: ext.district.regency_code,
+            regency_name: ext.district.regency_name,
+            province_code: ext.district.province_code,
+            province_name: ext.district.province_name,
+            postal_codes: prioritizedPostal,
+            matched_village: ext.matchedVillage,
+            latitude: ext.district.latitude,
+            longitude: ext.district.longitude,
+            label: ext.matchedVillage
+              ? `Desa/Kel. ${ext.matchedVillage}, Kec. ${ext.district.name}, ${ext.district.regency_name}, ${ext.district.province_name}`
+              : `${ext.district.name}, ${ext.district.regency_name}, ${ext.district.province_name}`,
+          });
+        }
+      }
+
       return rows;
     },
-    { l1TtlSec: 86_400 }
+    {
+      l1TtlSec: () => (repo.isDegraded?.() ? 120 : 86_400),
+      memTtlMs: () => (repo.isDegraded?.() ? 60_000 : 3_600_000),
+    }
   );
 
   return NextResponse.json(

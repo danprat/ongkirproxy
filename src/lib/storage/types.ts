@@ -210,4 +210,7 @@ export interface Repository {
     pruned_l2_cache: number;
   }>;
   getOverviewStats(): Promise<OverviewStats>;
+
+  isDegraded?: () => boolean;
+  degradedReason?: () => string | null;
 }
