@@ -316,6 +316,10 @@ interface RateRequest {
 }
 \`\`\`
 
+\`couriers\` filters the returned courier rates. For JNE only, send \`couriers: ["jne"]\`.
+\`provider\` selects one upstream vendor API (\`openresi\`, \`rajaongkir\`, \`biteship\`, or \`apicoid\`).
+If \`provider\` is omitted, the proxy selects vendors automatically and can fail over between them.
+
 **Quickstart — cURL (Dusun/Desa without postal code):**
 \`\`\`bash
 curl -X POST "${base}/api/v1/rates" \\

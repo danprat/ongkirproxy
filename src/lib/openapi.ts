@@ -183,7 +183,7 @@ export function buildOpenApiSpec(serverUrl = "") {
               items: { type: "string" },
               example: ["jne", "sicepat", "jnt"],
               description:
-                "Optional canonical courier codes (e.g. jne, jnt, sicepat, anteraja, idexpress, lion, pos, tiki, wahana, sap, paxel, jntcargo, rex, gosend, grab, lalamove). Omit for all regular/cargo couriers.",
+                "Optional canonical courier codes (e.g. jne, jnt, sicepat, anteraja, idexpress, lion, pos, tiki, wahana, sap, paxel, jntcargo, rex, gosend, grab, lalamove). Use ['jne'] for JNE only. Omit for all regular/cargo couriers.",
             },
             service_types: {
               type: "array",
@@ -214,7 +214,7 @@ export function buildOpenApiSpec(serverUrl = "") {
               type: "string",
               enum: ["openresi", "rajaongkir", "biteship", "apicoid"],
               description:
-                "Optional explicit vendor override (also accepted via x-provider header).",
+                "Optional explicit upstream vendor override (also accepted via x-provider header). This is separate from courier filtering. Omit to select vendors automatically.",
             },
             allow_fallback: {
               type: "boolean",
