@@ -39,8 +39,6 @@ function createFailingPrimaryRepo(errorMsg = "Turso monthly row read quota excee
     listProvinces: fail,
     listRegencies: fail,
     listDistricts: fail,
-    upsertLocationsBatch: fail,
-    upsertFullIndonesiaBulk: fail,
     getVendorLocationMapping: fail,
     upsertVendorLocationMapping: fail,
     listVendorLocationMappings: fail,
@@ -205,6 +203,13 @@ describe("Full degraded-mode resilience when Upstash and/or TursoDB hit quota li
 
     const searched = await repo.searchLocations("Kebayoran", 10);
     expect(searched.some((d) => d.name.includes("Kebayoran"))).toBe(true);
+
+    const searchedVillages = await repo.searchVillages("Desa Pasinggangan", 5);
+    expect(
+      searchedVillages.some(
+        (vm) => vm.village.name === "Pasinggangan" && vm.village.postal_code === "53192"
+      )
+    ).toBe(true);
 
     // Provider configs & vendor keys synthesized cleanly
     const providers = await repo.listProviderConfigs();

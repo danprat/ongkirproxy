@@ -4,7 +4,6 @@ import {
   authenticateClientRequest,
   extractClientApiKey,
 } from "@/lib/auth/client-auth";
-import { cacheKeys, getCacheClient, getCachedLocationData } from "@/lib/cache";
 import { getRepository } from "@/lib/storage";
 
 export const runtime = "nodejs";
@@ -43,24 +42,15 @@ export async function GET(request: Request) {
   const boundedLimit = explicitLimit ?? 100;
 
   const repo = getRepository();
-  const cache = getCacheClient();
 
   const districts = regencyCode
     ? explicitLimit === undefined && offset === 0
-      ? await getCachedLocationData(
-          cacheKeys.locationsDistricts(regencyCode),
-          cache,
-          () => repo.listDistricts(regencyCode)
-        )
+      ? await repo.listDistricts(regencyCode)
       : await repo.listDistricts(regencyCode, {
           limit: boundedLimit,
           offset,
         })
-    : await getCachedLocationData(
-        cacheKeys.locationsDistrictsPage(boundedLimit, offset),
-        cache,
-        () => repo.listDistricts(undefined, { limit: boundedLimit, offset })
-      );
+    : await repo.listDistricts(undefined, { limit: boundedLimit, offset });
 
   return NextResponse.json(
     {

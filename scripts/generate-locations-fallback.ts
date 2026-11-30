@@ -38,13 +38,16 @@ async function main() {
 
   const client = createClient({ url, ...(authToken ? { authToken } : {}) });
   try {
-    const [provRs, regRs, distRs] = await Promise.all([
+    const [provRs, regRs, distRs, vilRs] = await Promise.all([
       client.execute("SELECT code, name FROM provinces ORDER BY code ASC"),
       client.execute(
         "SELECT code, province_code, name, type FROM regencies ORDER BY code ASC"
       ),
       client.execute(
         "SELECT code, regency_code, province_code, name, postal_codes_json, latitude, longitude FROM districts ORDER BY code ASC"
+      ),
+      client.execute(
+        "SELECT code, district_code, name, postal_code FROM villages ORDER BY code ASC"
       ),
     ]);
 
@@ -89,18 +92,55 @@ async function main() {
       .gzipSync(Buffer.from(jsonStr, "utf8"), { level: 9 })
       .toString("base64");
 
-    const outPath = path.resolve(
+    const outDistPath = path.resolve(
       process.cwd(),
       "src/data/indonesia-locations-fallback.ts"
     );
-    const tsContent = `// Auto-generated compact Kemendagri 2025 fallback dataset (${p.length} provinces, ${r.length} regencies, ${d.length} districts).
-// Loaded lazily via dynamic import ONLY when TursoDB is unavailable or over quota.
+    const tsContent = `// Auto-generated compact Kemendagri 2025 dataset (${p.length} provinces, ${r.length} regencies, ${d.length} districts).
+// Loaded lazily via dynamic import on Vercel with 0 TursoDB / Upstash usage.
 export const LOCATIONS_FALLBACK_GZIP_B64 = "${gzB64}";
 `;
-    fs.writeFileSync(outPath, tsContent, "utf8");
-    const sizeKb = (Buffer.byteLength(tsContent, "utf8") / 1024).toFixed(1);
+    fs.writeFileSync(outDistPath, tsContent, "utf8");
+    const distSizeKb = (Buffer.byteLength(tsContent, "utf8") / 1024).toFixed(1);
+
+    // Compact TSV for all villages: district_code\tsuffix\tname\tpostal_code
+    const tsvLines: string[] = [];
+    for (const row of vilRs.rows) {
+      const code = String(row.code);
+      const districtCode = String(row.district_code);
+      const suffix = code.startsWith(districtCode)
+        ? code.slice(districtCode.length)
+        : code;
+      const name = String(row.name).replace(/[\t\r\n]+/g, " ").trim();
+      const postal = row.postal_code
+        ? String(row.postal_code).replace(/[\t\r\n]+/g, "").trim()
+        : "";
+      tsvLines.push(`${districtCode}\t${suffix}\t${name}\t${postal}`);
+    }
+
+    const villagesTsv = tsvLines.join("\n");
+    const villagesGzB64 = zlib
+      .gzipSync(Buffer.from(villagesTsv, "utf8"), { level: 9 })
+      .toString("base64");
+
+    const outVilPath = path.resolve(
+      process.cwd(),
+      "src/data/indonesia-villages-fallback.ts"
+    );
+    const vilTsContent = `// Auto-generated compact Kemendagri 2025 villages dataset (${tsvLines.length} villages).
+// Loaded lazily via dynamic import only when village search runs (0 TursoDB / Upstash usage).
+export const VILLAGES_FALLBACK_GZIP_B64 = "${villagesGzB64}";
+`;
+    fs.writeFileSync(outVilPath, vilTsContent, "utf8");
+    const vilSizeKb = (Buffer.byteLength(vilTsContent, "utf8") / 1024).toFixed(
+      1
+    );
+
     console.log(
-      `Generated ${outPath}: ${p.length} provinces, ${r.length} regencies, ${d.length} districts (${sizeKb} KB)`
+      `Generated ${outDistPath}: ${p.length} provinces, ${r.length} regencies, ${d.length} districts (${distSizeKb} KB)`
+    );
+    console.log(
+      `Generated ${outVilPath}: ${tsvLines.length} villages (${vilSizeKb} KB)`
     );
   } finally {
     client.close();

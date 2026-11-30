@@ -28,32 +28,6 @@ describe("Indonesian address (dusun/desa/kecamatan) & postal fallback resolver",
     const banyumasDist = await repo.getDistrictByCode("330211");
     expect(banyumasDist).not.toBeNull();
 
-    await repo.upsertFullIndonesiaBulk({
-      provinces: [{ code: "33", name: "Jawa Tengah" }],
-      regencies: [{ code: "3302", province_code: "33", name: "Kabupaten Banyumas", type: "kabupaten" }],
-      districts: [banyumasDist!],
-      villages: [
-        {
-          code: "3302112002",
-          district_code: "330211",
-          name: "Pasinggangan",
-          district_name: banyumasDist!.name,
-          regency_name: banyumasDist!.regency_name,
-          province_name: banyumasDist!.province_name,
-          postal_code: "53192",
-        },
-        {
-          code: "3302112001",
-          district_code: "330211",
-          name: "Binangun",
-          district_name: banyumasDist!.name,
-          regency_name: banyumasDist!.regency_name,
-          province_name: banyumasDist!.province_name,
-          postal_code: "53192",
-        },
-      ],
-    });
-
     // 1. Structured village + district (no postal code)
     const structured = await resolveCanonicalLocation(
       { village: "Pasinggangan", district: "Banyumas" },

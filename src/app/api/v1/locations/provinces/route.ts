@@ -4,7 +4,6 @@ import {
   authenticateClientRequest,
   extractClientApiKey,
 } from "@/lib/auth/client-auth";
-import { cacheKeys, getCacheClient, getCachedLocationData } from "@/lib/cache";
 import { getRepository } from "@/lib/storage";
 
 export const runtime = "nodejs";
@@ -30,12 +29,7 @@ export async function GET(request: Request) {
   }
 
   const repo = getRepository();
-  const cache = getCacheClient();
-  const provinces = await getCachedLocationData(
-    cacheKeys.locationsProvinces(),
-    cache,
-    () => repo.listProvinces()
-  );
+  const provinces = await repo.listProvinces();
   return NextResponse.json(
     { success: true, count: provinces.length, data: provinces },
     {

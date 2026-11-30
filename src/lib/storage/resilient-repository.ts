@@ -1,6 +1,6 @@
 import { getRuntimeConfig } from "../config";
 import { encryptSecret, hashApiKey, maskSecret } from "../crypto";
-import { getFallbackLocationStore } from "../locations/fallback-store";
+import { getLocalLocationStore } from "../locations/local-store";
 import type {
   ClientApiKey,
   District,
@@ -11,7 +11,6 @@ import type {
   Regency,
   RequestLog,
   VendorApiKey,
-  Village,
   VillageSearchMatch,
 } from "../types/domain";
 import { DEMO_CLIENT_API_KEY } from "./turso-repository";
@@ -431,95 +430,46 @@ export class ResilientRepository implements Repository {
     await this.writeFailOpen(() => this.primary.touchClientKeyUsage(id));
   }
 
-  // Master Locations ---------------------------------------------------------
+  // Master Locations (Bundled Vercel LocalLocationStore — 0 TursoDB reads) ----
   async searchLocations(query: string, limit = 15): Promise<District[]> {
-    return this.readWithFallback(
-      () => this.primary.searchLocations(query, limit),
-      async () => {
-        const store = await getFallbackLocationStore();
-        return store.searchLocations(query, limit);
-      }
-    );
+    const store = await getLocalLocationStore();
+    return store.searchLocations(query, limit);
   }
 
   async searchVillages(
     query: string,
     limit = 15
   ): Promise<VillageSearchMatch[]> {
-    return this.readWithFallback(
-      () => this.primary.searchVillages(query, limit),
-      () => []
-    );
+    const store = await getLocalLocationStore();
+    return store.searchVillages(query, limit);
   }
 
   async getDistrictByCode(code: string): Promise<District | null> {
-    return this.readWithFallback(
-      () => this.primary.getDistrictByCode(code),
-      async () => {
-        const store = await getFallbackLocationStore();
-        return store.getDistrictByCode(code);
-      }
-    );
+    const store = await getLocalLocationStore();
+    return store.getDistrictByCode(code);
   }
 
   async getDistrictsByPostalCode(postalCode: string): Promise<District[]> {
-    return this.readWithFallback(
-      () => this.primary.getDistrictsByPostalCode(postalCode),
-      async () => {
-        const store = await getFallbackLocationStore();
-        return store.getDistrictsByPostalCode(postalCode);
-      }
-    );
+    const store = await getLocalLocationStore();
+    return store.getDistrictsByPostalCode(postalCode);
   }
 
   async listProvinces(): Promise<Province[]> {
-    return this.readWithFallback(
-      () => this.primary.listProvinces(),
-      async () => {
-        const store = await getFallbackLocationStore();
-        return store.listProvinces();
-      }
-    );
+    const store = await getLocalLocationStore();
+    return store.listProvinces();
   }
 
   async listRegencies(provinceCode?: string): Promise<Regency[]> {
-    return this.readWithFallback(
-      () => this.primary.listRegencies(provinceCode),
-      async () => {
-        const store = await getFallbackLocationStore();
-        return store.listRegencies(provinceCode);
-      }
-    );
+    const store = await getLocalLocationStore();
+    return store.listRegencies(provinceCode);
   }
 
   async listDistricts(
     regencyCode?: string,
     options?: { limit?: number; offset?: number }
   ): Promise<District[]> {
-    return this.readWithFallback(
-      () => this.primary.listDistricts(regencyCode, options),
-      async () => {
-        const store = await getFallbackLocationStore();
-        return store.listDistricts(regencyCode, options);
-      }
-    );
-  }
-
-  async upsertLocationsBatch(data: {
-    provinces?: Province[];
-    regencies?: Regency[];
-    districts?: District[];
-  }): Promise<void> {
-    await this.writeOrThrow(() => this.primary.upsertLocationsBatch(data));
-  }
-
-  async upsertFullIndonesiaBulk(data: {
-    provinces: Province[];
-    regencies: Regency[];
-    districts: District[];
-    villages: Village[];
-  }): Promise<void> {
-    await this.writeOrThrow(() => this.primary.upsertFullIndonesiaBulk(data));
+    const store = await getLocalLocationStore();
+    return store.listDistricts(regencyCode, options);
   }
 
   // Vendor Location Mappings -------------------------------------------------

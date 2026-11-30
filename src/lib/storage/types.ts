@@ -13,7 +13,6 @@ import type {
   ResolvedLocationSummary,
   RotationStrategy,
   VendorApiKey,
-  Village,
   VillageSearchMatch,
 } from "../types/domain";
 
@@ -159,17 +158,6 @@ export interface Repository {
     regencyCode?: string,
     options?: { limit?: number; offset?: number }
   ): Promise<District[]>;
-  upsertLocationsBatch(data: {
-    provinces?: Province[];
-    regencies?: Regency[];
-    districts?: District[];
-  }): Promise<void>;
-  upsertFullIndonesiaBulk(data: {
-    provinces: Province[];
-    regencies: Regency[];
-    districts: District[];
-    villages: Village[];
-  }): Promise<void>;
 
   // Vendor Location Mappings
   getVendorLocationMapping(

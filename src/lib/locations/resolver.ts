@@ -1,4 +1,4 @@
-import { cacheKeys, getCachedLocationData, type CacheClient } from "../cache";
+import { cacheKeys, type CacheClient } from "../cache";
 import { getRuntimeConfig } from "../config";
 import type { Repository } from "../storage";
 import type {
@@ -26,7 +26,6 @@ export class LocationResolutionError extends Error {
   }
 }
 
-const DISTRICT_CACHE_TTL_SEC = 86400; // 24 hours
 const LOCATION_CACHE_TTL_SEC = 86400; // 24 hours
 
 interface ParsedAddressInput {
@@ -360,14 +359,7 @@ export async function resolveCanonicalLocation(
   cache?: CacheClient
 ): Promise<CanonicalLocationResult> {
   if (point.district_code) {
-    const cKey = cacheKeys.district(point.district_code);
-    let district = cache ? await cache.get<District>(cKey) : null;
-    if (!district) {
-      district = await repo.getDistrictByCode(point.district_code);
-      if (district && cache) {
-        await cache.set(cKey, district, DISTRICT_CACHE_TTL_SEC);
-      }
-    }
+    const district = await repo.getDistrictByCode(point.district_code);
     if (!district) {
       throw new LocationResolutionError(
         `District code ${point.district_code} not found in master locations`
@@ -389,14 +381,7 @@ export async function resolveCanonicalLocation(
     Boolean(point.regency);
 
   if (point.postal_code && !hasAddressFields) {
-    const matches = cache
-      ? await getCachedLocationData(
-          cacheKeys.postalDistricts(point.postal_code),
-          cache,
-          () => repo.getDistrictsByPostalCode(point.postal_code!),
-          { l1TtlSec: DISTRICT_CACHE_TTL_SEC, cacheEmpty: false }
-        )
-      : await repo.getDistrictsByPostalCode(point.postal_code);
+    const matches = await repo.getDistrictsByPostalCode(point.postal_code);
     if (matches.length > 0) {
       const chosen = matches[0];
       return {
@@ -460,26 +445,6 @@ export async function resolveCanonicalLocation(
 
   if (hasAddressFields) {
     const parsed = parseIndonesianAddressInput(point);
-    const cacheKey = cacheKeys.addressLookup(
-      JSON.stringify({
-        p: parsed.postalCode,
-        v: parsed.village,
-        d: parsed.district,
-        r: parsed.regency,
-        pr: parsed.province,
-        q: parsed.rawText.toLowerCase(),
-      })
-    );
-    const cachedAddr = cache
-      ? await cache.get<CanonicalLocationResult>(cacheKey)
-      : null;
-    if (cachedAddr) {
-      return {
-        ...cachedAddr,
-        latitude: point.latitude ?? cachedAddr.latitude,
-        longitude: point.longitude ?? cachedAddr.longitude,
-      };
-    }
 
     // 1. Try village + district/regency resolution when village hint is present
     if (parsed.village) {
@@ -498,7 +463,7 @@ export async function resolveCanonicalLocation(
           best.village.postal_code ??
           best.district.postal_codes[0] ??
           null;
-        const result: CanonicalLocationResult = {
+        return {
           district: best.district,
           postalCode,
           matchedVillage: best.village.name,
@@ -506,8 +471,6 @@ export async function resolveCanonicalLocation(
           longitude: point.longitude ?? best.district.longitude,
           warning: `Resolved "${parsed.rawText}" to Desa/Kel. ${best.village.name}, Kec. ${best.district.name}, ${best.district.regency_name} (${best.district.code}${postalCode ? `, postal ${postalCode}` : ""}).`,
         };
-        if (cache) await cache.set(cacheKey, result, LOCATION_CACHE_TTL_SEC);
-        return result;
       }
     }
 
@@ -525,15 +488,13 @@ export async function resolveCanonicalLocation(
         );
         const best = ranked[0];
         const postalCode = parsed.postalCode ?? best.postal_codes[0] ?? null;
-        const result: CanonicalLocationResult = {
+        return {
           district: best,
           postalCode,
           latitude: point.latitude ?? best.latitude,
           longitude: point.longitude ?? best.longitude,
           warning: `Resolved "${parsed.rawText}" to Kec. ${best.name}, ${best.regency_name} (${best.code}${postalCode ? `, postal ${postalCode}` : ""}).`,
         };
-        if (cache) await cache.set(cacheKey, result, LOCATION_CACHE_TTL_SEC);
-        return result;
       }
     }
 
@@ -590,7 +551,7 @@ export async function resolveCanonicalLocation(
             topV.village.postal_code ??
             topV.district.postal_codes[0] ??
             null;
-          const result: CanonicalLocationResult = {
+          return {
             district: topV.district,
             postalCode,
             matchedVillage: topV.village.name,
@@ -598,8 +559,6 @@ export async function resolveCanonicalLocation(
             longitude: point.longitude ?? topV.district.longitude,
             warning: `Resolved "${parsed.rawText}" to Desa/Kel. ${topV.village.name}, Kec. ${topV.district.name}, ${topV.district.regency_name} (${topV.district.code}${postalCode ? `, postal ${postalCode}` : ""}).`,
           };
-          if (cache) await cache.set(cacheKey, result, LOCATION_CACHE_TTL_SEC);
-          return result;
         }
       }
 
@@ -612,65 +571,17 @@ export async function resolveCanonicalLocation(
         );
         const bestD = rankedD[0];
         const postalCode = parsed.postalCode ?? bestD.postal_codes[0] ?? null;
-        const result: CanonicalLocationResult = {
+        return {
           district: bestD,
           postalCode,
           latitude: point.latitude ?? bestD.latitude,
           longitude: point.longitude ?? bestD.longitude,
           warning: `Resolved "${parsed.rawText}" to Kec. ${bestD.name}, ${bestD.regency_name} (${bestD.code}${postalCode ? `, postal ${postalCode}` : ""}).`,
         };
-        if (cache) await cache.set(cacheKey, result, LOCATION_CACHE_TTL_SEC);
-        return result;
       }
     }
 
-    // 4. Degraded village fallback via OpenResi directory if primary TursoDB is degraded
-    if (repo.isDegraded?.()) {
-      const openresiQuery =
-        parsed.village ?? parsed.cleanedSegments[0] ?? parsed.rawText;
-      if (openresiQuery.length >= 3) {
-        const ext = await resolveViaOpenResiDirectory(openresiQuery, repo);
-        if (ext.district) {
-          const postalCode =
-            parsed.postalCode ??
-            ext.postalCode ??
-            ext.district.postal_codes[0] ??
-            null;
-          return {
-            district: ext.district,
-            postalCode,
-            matchedVillage: ext.matchedVillage,
-            latitude: point.latitude ?? ext.district.latitude,
-            longitude: point.longitude ?? ext.district.longitude,
-            warning: `Resolved "${parsed.rawText}" via degraded OpenResi fallback to Kec. ${ext.district.name}, ${ext.district.regency_name}.`,
-          };
-        }
-        if (ext.postalCode || ext.labelHint) {
-          const synthetic: District = {
-            code: "000000",
-            regency_code: "0000",
-            province_code: "00",
-            name: ext.labelHint ?? openresiQuery,
-            regency_name: "Indonesia",
-            province_name: "Indonesia",
-            postal_codes: ext.postalCode ? [ext.postalCode] : [],
-            latitude: point.latitude ?? null,
-            longitude: point.longitude ?? null,
-            search_text: parsed.rawText.toLowerCase(),
-          };
-          return {
-            district: synthetic,
-            postalCode: parsed.postalCode ?? ext.postalCode,
-            matchedVillage: ext.matchedVillage,
-            latitude: point.latitude ?? null,
-            longitude: point.longitude ?? null,
-            warning: `Degraded directory passthrough for "${parsed.rawText}" via OpenResi.`,
-          };
-        }
-      }
-    }
-
-    // 5. Last resort: if postal_code was embedded in query, resolve via postal code
+    // 4. Last resort: if postal_code was embedded in query, resolve via postal code
     if (parsed.postalCode) {
       return resolveCanonicalLocation(
         { postal_code: parsed.postalCode, latitude: point.latitude, longitude: point.longitude },
