@@ -85,6 +85,35 @@ export const cacheKeys = {
     return `ongkir:loc:dist:${code}`;
   },
 
+  postalDistricts(postalCode: string): string {
+    return `ongkir:loc:postal:v1:${postalCode}`;
+  },
+
+  locationsProvinces(): string {
+    return "ongkir:loc:provinces:v1";
+  },
+
+  locationsRegencies(provinceCode?: string): string {
+    return `ongkir:loc:regencies:v1:${provinceCode ?? "all"}`;
+  },
+
+  locationsDistricts(regencyCode: string): string {
+    return `ongkir:loc:districts:v1:${regencyCode}`;
+  },
+
+  locationsDistrictsPage(limit: number, offset: number): string {
+    return `ongkir:loc:districts:v1:page:${limit}:${offset}`;
+  },
+
+  locationsSearch(normalizedQuery: string, limit: number): string {
+    const hash = crypto
+      .createHash("sha256")
+      .update(normalizedQuery)
+      .digest("hex")
+      .slice(0, 24);
+    return `ongkir:loc:search:v1:${limit}:${hash}`;
+  },
+
   addressLookup(normalizedQuery: string): string {
     const hash = crypto
       .createHash("sha256")

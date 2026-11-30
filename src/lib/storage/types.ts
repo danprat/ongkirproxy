@@ -155,7 +155,10 @@ export interface Repository {
   getDistrictsByPostalCode(postalCode: string): Promise<District[]>;
   listProvinces(): Promise<Province[]>;
   listRegencies(provinceCode?: string): Promise<Regency[]>;
-  listDistricts(regencyCode?: string): Promise<District[]>;
+  listDistricts(
+    regencyCode?: string,
+    options?: { limit?: number; offset?: number }
+  ): Promise<District[]>;
   upsertLocationsBatch(data: {
     provinces?: Province[];
     regencies?: Regency[];

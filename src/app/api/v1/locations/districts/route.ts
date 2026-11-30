@@ -4,6 +4,7 @@ import {
   authenticateClientRequest,
   extractClientApiKey,
 } from "@/lib/auth/client-auth";
+import { cacheKeys, getCacheClient, getCachedLocationData } from "@/lib/cache";
 import { getRepository } from "@/lib/storage";
 
 export const runtime = "nodejs";
@@ -30,13 +31,44 @@ export async function GET(request: Request) {
 
   const url = new URL(request.url);
   const regencyCode = url.searchParams.get("regency_code")?.trim() || undefined;
+  const limitRaw = url.searchParams.get("limit");
+  const offsetRaw = Number.parseInt(url.searchParams.get("offset") ?? "0", 10);
+  const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
+
+  const parsedLimit =
+    limitRaw !== null ? Number.parseInt(limitRaw, 10) : Number.NaN;
+  const explicitLimit = Number.isFinite(parsedLimit)
+    ? Math.min(Math.max(parsedLimit, 1), 500)
+    : undefined;
+  const boundedLimit = explicitLimit ?? 100;
+
   const repo = getRepository();
-  const districts = await repo.listDistricts(regencyCode);
+  const cache = getCacheClient();
+
+  const districts = regencyCode
+    ? explicitLimit === undefined && offset === 0
+      ? await getCachedLocationData(
+          cacheKeys.locationsDistricts(regencyCode),
+          cache,
+          () => repo.listDistricts(regencyCode)
+        )
+      : await repo.listDistricts(regencyCode, {
+          limit: boundedLimit,
+          offset,
+        })
+    : await getCachedLocationData(
+        cacheKeys.locationsDistrictsPage(boundedLimit, offset),
+        cache,
+        () => repo.listDistricts(undefined, { limit: boundedLimit, offset })
+      );
 
   return NextResponse.json(
     {
       success: true,
       count: districts.length,
+      ...(regencyCode
+        ? {}
+        : { pagination: { limit: boundedLimit, offset } }),
       data: districts.map((d) => ({
         district_code: d.code,
         district_name: d.name,
@@ -49,6 +81,12 @@ export async function GET(request: Request) {
         longitude: d.longitude,
       })),
     },
-    { status: 200, headers }
+    {
+      status: 200,
+      headers: {
+        ...headers,
+        "Cache-Control": "private, max-age=300",
+      },
+    }
   );
 }

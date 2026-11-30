@@ -1,4 +1,4 @@
-import { cacheKeys, type CacheClient } from "../cache";
+import { cacheKeys, getCachedLocationData, type CacheClient } from "../cache";
 import { getRuntimeConfig } from "../config";
 import type { Repository } from "../storage";
 import type {
@@ -340,7 +340,14 @@ export async function resolveCanonicalLocation(
     Boolean(point.regency);
 
   if (point.postal_code && !hasAddressFields) {
-    const matches = await repo.getDistrictsByPostalCode(point.postal_code);
+    const matches = cache
+      ? await getCachedLocationData(
+          cacheKeys.postalDistricts(point.postal_code),
+          cache,
+          () => repo.getDistrictsByPostalCode(point.postal_code!),
+          { l1TtlSec: DISTRICT_CACHE_TTL_SEC, cacheEmpty: false }
+        )
+      : await repo.getDistrictsByPostalCode(point.postal_code);
     if (matches.length > 0) {
       const chosen = matches[0];
       return {
@@ -484,17 +491,21 @@ export async function resolveCanonicalLocation(
     // 3. Unstructured free-text fallback: search villages & districts using sliding segments / right-most terms
     const segs = parsed.cleanedSegments;
     const candidateQueries: string[] = [];
+    const pushUniqueQuery = (q: string) => {
+      const normalized = q.trim();
+      if (normalized.length >= 2 && !candidateQueries.includes(normalized)) {
+        candidateQueries.push(normalized);
+      }
+    };
     if (segs.length >= 2) {
-      candidateQueries.push(segs.slice(-2).join(" "));
-      candidateQueries.push(segs.slice(0, 2).join(" "));
-      candidateQueries.push(segs.join(" "));
+      pushUniqueQuery(segs.slice(-2).join(" "));
+      pushUniqueQuery(segs.slice(0, 2).join(" "));
+      pushUniqueQuery(segs.join(" "));
       for (let i = segs.length - 1; i >= 0; i--) {
-        if (!candidateQueries.includes(segs[i])) {
-          candidateQueries.push(segs[i]);
-        }
+        pushUniqueQuery(segs[i]);
       }
     } else if (segs.length === 1) {
-      candidateQueries.push(segs[0]);
+      pushUniqueQuery(segs[0]);
       // Strip leading dusun words in comma-less strings like "Dusun Kalisube Pasinggangan Banyumas"
       const words = segs[0]
         .replace(
@@ -506,10 +517,10 @@ export async function resolveCanonicalLocation(
         .split(" ")
         .filter((w) => w.length >= 2);
       if (words.length >= 2) {
-        candidateQueries.push(words.join(" "));
-        candidateQueries.push(words.slice(-2).join(" "));
+        pushUniqueQuery(words.join(" "));
+        pushUniqueQuery(words.slice(-2).join(" "));
         if (words.length >= 3) {
-          candidateQueries.push(words.slice(-3).join(" "));
+          pushUniqueQuery(words.slice(-3).join(" "));
         }
       }
     }

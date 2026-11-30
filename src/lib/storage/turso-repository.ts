@@ -40,6 +40,7 @@ import type {
 } from "./types";
 
 export const DEMO_CLIENT_API_KEY = "ongkir_test_demo_key_12345";
+export const CURRENT_SCHEMA_VERSION = "2026-04-v1";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS app_settings (
@@ -336,13 +337,38 @@ function mapLogRow(row: Record<string, unknown>): RequestLog {
   };
 }
 
-function sanitizeFtsQuery(raw: string): string | null {
+const FTS_ADMIN_NOISE_TOKENS = new Set([
+  "desa",
+  "ds",
+  "kelurahan",
+  "kel",
+  "kecamatan",
+  "kec",
+  "kabupaten",
+  "kab",
+  "provinsi",
+  "prov",
+  "dusun",
+  "dsn",
+  "dukuh",
+  "dk",
+  "rt",
+  "rw",
+]);
+
+export function tokenizeLocationQuery(raw: string): string[] {
   const tokens = raw
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
+  if (tokens.length === 0) return [];
+  const filtered = tokens.filter((t) => !FTS_ADMIN_NOISE_TOKENS.has(t));
+  return filtered.length > 0 ? filtered : tokens;
+}
+
+export function buildFtsAndQuery(tokens: string[]): string | null {
   if (tokens.length === 0) return null;
   return tokens.map((t) => `${t}*`).join(" AND ");
 }
@@ -351,6 +377,7 @@ export class TursoRepository implements Repository {
   readonly backendName: "turso" | "libsql-local";
   private readonly client: Client;
   private readonly isLocalFile: boolean;
+  private readonly isInMemory: boolean;
   private readonly seedMockKeys: boolean;
   private initPromise: Promise<void> | null = null;
 
@@ -369,6 +396,7 @@ export class TursoRepository implements Repository {
       url.startsWith("https://") ||
       url.startsWith("http://");
     this.isLocalFile = url.startsWith("file:");
+    this.isInMemory = url === ":memory:";
     this.backendName = isRemote ? "turso" : "libsql-local";
     this.seedMockKeys =
       options?.seedMockKeys ?? cfg.vendorMode === "mock";
@@ -401,8 +429,26 @@ export class TursoRepository implements Repository {
     if (this.isLocalFile) {
       await this.client.execute("PRAGMA journal_mode = WAL");
       await this.client.execute("PRAGMA busy_timeout = 5000");
+      await this.client.execute("PRAGMA foreign_keys = ON");
+    } else if (this.isInMemory) {
+      await this.client.execute("PRAGMA foreign_keys = ON");
     }
-    await this.client.execute("PRAGMA foreign_keys = ON");
+
+    // 1-row cold-start fast-path for already initialized databases
+    try {
+      const verRs = await this.client.execute(
+        `SELECT value FROM app_settings WHERE key = 'schema_version'`
+      );
+      if (String(verRs.rows[0]?.value ?? "") === CURRENT_SCHEMA_VERSION) {
+        return;
+      }
+    } catch {
+      // Fresh database (app_settings does not exist yet) -> proceed to full init
+    }
+
+    if (!this.isLocalFile && !this.isInMemory) {
+      await this.client.execute("PRAGMA foreign_keys = ON");
+    }
 
     for (const stmt of SCHEMA_STATEMENTS) {
       await this.client.execute(stmt);
@@ -559,11 +605,11 @@ export class TursoRepository implements Repository {
       });
     }
 
-    // Seed demo client key if table is empty
-    const clientCountRs = await this.client.execute(
-      "SELECT COUNT(*) AS cnt FROM client_api_keys"
+    // Seed demo client key if table is empty (1 row read via LIMIT 1)
+    const clientPresentRs = await this.client.execute(
+      "SELECT 1 AS present FROM client_api_keys LIMIT 1"
     );
-    if (Number(clientCountRs.rows[0]?.cnt ?? 0) === 0) {
+    if (clientPresentRs.rows.length === 0) {
       await this.client.execute({
         sql: `INSERT INTO client_api_keys (id, name, key_prefix, key_hash, status, rate_limit_per_min, allowed_providers_json, total_requests, created_at)
               VALUES (?, ?, ?, ?, 'active', 120, NULL, 0, ?)`,
@@ -579,10 +625,10 @@ export class TursoRepository implements Repository {
 
     // Seed mock vendor keys only in mock mode when pool is empty
     if (this.seedMockKeys) {
-      const vkCountRs = await this.client.execute(
-        "SELECT COUNT(*) AS cnt FROM vendor_api_keys"
+      const vkPresentRs = await this.client.execute(
+        "SELECT 1 AS present FROM vendor_api_keys LIMIT 1"
       );
-      if (Number(vkCountRs.rows[0]?.cnt ?? 0) === 0) {
+      if (vkPresentRs.rows.length === 0) {
         const mockSeeds: Array<{
           provider: ProviderId;
           label: string;
@@ -655,10 +701,10 @@ export class TursoRepository implements Repository {
     }
 
     // Seed starter Indonesian locations (including all 27 Banyumas districts) if empty
-    const distCountRs = await this.client.execute(
-      "SELECT COUNT(*) AS cnt FROM districts"
+    const distPresentRs = await this.client.execute(
+      "SELECT 1 AS present FROM districts LIMIT 1"
     );
-    if (Number(distCountRs.rows[0]?.cnt ?? 0) === 0) {
+    if (distPresentRs.rows.length === 0) {
       const provinceMap = new Map(SEED_PROVINCES.map((p) => [p.code, p.name]));
       const regencyMap = new Map(SEED_REGENCIES.map((r) => [r.code, r.name]));
       const districts: District[] = SEED_DISTRICTS.map((d) => {
@@ -684,6 +730,12 @@ export class TursoRepository implements Repository {
         districts,
       });
     }
+
+    await this.client.execute({
+      sql: `INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      args: [CURRENT_SCHEMA_VERSION, now],
+    });
   }
 
   private async upsertLocationsBatchInternal(data: {
@@ -1257,33 +1309,29 @@ export class TursoRepository implements Repository {
       if (byPostal.length > 0) return byPostal.slice(0, limit);
     }
 
-    // 3. FTS5 search
-    const ftsQuery = sanitizeFtsQuery(clean);
-    if (ftsQuery) {
-      try {
-        const rs = await this.client.execute({
-          sql: `SELECT d.*
-                FROM districts_fts f
-                JOIN districts d ON d.code = f.code
-                WHERE districts_fts MATCH ?
-                ORDER BY rank, d.name ASC
-                LIMIT ?`,
-          args: [ftsQuery, limit],
-        });
-        if (rs.rows.length > 0) {
-          return rs.rows.map((r) => mapDistrictRow(r as Record<string, unknown>));
-        }
-      } catch {
-        // Fall through to LIKE query if FTS syntax cannot parse
-      }
-    }
+    // 3. FTS5 search only (no LIKE full-table scan fallback)
+    const tokens = tokenizeLocationQuery(clean);
+    const ftsQuery = buildFtsAndQuery(tokens);
+    if (!ftsQuery) return [];
 
-    // 4. Fallback LIKE search
-    const rs = await this.client.execute({
-      sql: `SELECT * FROM districts WHERE search_text LIKE ? ORDER BY name ASC LIMIT ?`,
-      args: [`%${clean.toLowerCase()}%`, limit],
-    });
-    return rs.rows.map((r) => mapDistrictRow(r as Record<string, unknown>));
+    try {
+      const rs = await this.client.execute({
+        sql: `SELECT d.*
+              FROM (
+                SELECT code, rank
+                FROM districts_fts
+                WHERE districts_fts MATCH ?
+                ORDER BY rank
+                LIMIT ?
+              ) f
+              JOIN districts d ON d.code = f.code
+              ORDER BY f.rank, d.name ASC`,
+        args: [ftsQuery, limit],
+      });
+      return rs.rows.map((r) => mapDistrictRow(r as Record<string, unknown>));
+    } catch {
+      return [];
+    }
   }
 
   async searchVillages(
@@ -1339,37 +1387,35 @@ export class TursoRepository implements Repository {
       d.search_text AS d_search_text
     `;
 
-    const ftsQuery = sanitizeFtsQuery(clean);
-    if (ftsQuery) {
-      try {
-        const rs = await this.client.execute({
-          sql: `SELECT ${selectCols}
-                FROM villages_fts f
-                JOIN villages v ON v.code = f.code
-                JOIN districts d ON d.code = v.district_code
-                WHERE villages_fts MATCH ?
-                ORDER BY rank, v.name ASC
-                LIMIT ?`,
-          args: [ftsQuery, limit],
-        });
-        if (rs.rows.length > 0) {
-          return rs.rows.map((r) => mapMatchRow(r as Record<string, unknown>));
-        }
-      } catch {
-        // Fall through to LIKE query
-      }
-    }
+    const tokens = tokenizeLocationQuery(clean);
+    if (tokens.length === 0) return [];
 
-    const rs = await this.client.execute({
-      sql: `SELECT ${selectCols}
-            FROM villages v
-            JOIN districts d ON d.code = v.district_code
-            WHERE LOWER(v.name) LIKE ?
-            ORDER BY v.name ASC
-            LIMIT ?`,
-      args: [`%${clean.toLowerCase()}%`, limit],
-    });
-    return rs.rows.map((r) => mapMatchRow(r as Record<string, unknown>));
+    // Single-token queries restrict to village name / postal_code so province/regency words never match thousands of villages
+    const ftsQuery =
+      tokens.length === 1
+        ? `{name postal_code} : ${tokens[0]}*`
+        : buildFtsAndQuery(tokens);
+    if (!ftsQuery) return [];
+
+    try {
+      const rs = await this.client.execute({
+        sql: `SELECT ${selectCols}
+              FROM (
+                SELECT code, rank
+                FROM villages_fts
+                WHERE villages_fts MATCH ?
+                ORDER BY rank
+                LIMIT ?
+              ) f
+              JOIN villages v ON v.code = f.code
+              JOIN districts d ON d.code = v.district_code
+              ORDER BY f.rank, v.name ASC`,
+        args: [ftsQuery, limit],
+      });
+      return rs.rows.map((r) => mapMatchRow(r as Record<string, unknown>));
+    } catch {
+      return [];
+    }
   }
 
   async getDistrictByCode(code: string): Promise<District | null> {
@@ -1425,14 +1471,31 @@ export class TursoRepository implements Repository {
     }));
   }
 
-  async listDistricts(regencyCode?: string): Promise<District[]> {
+  async listDistricts(
+    regencyCode?: string,
+    options?: { limit?: number; offset?: number }
+  ): Promise<District[]> {
     await this.ensureInitialized();
+    const limit =
+      options?.limit !== undefined
+        ? Math.min(Math.max(options.limit, 1), 500)
+        : undefined;
+    const offset = Math.max(options?.offset ?? 0, 0);
+
     const rs = regencyCode
-      ? await this.client.execute({
-          sql: `SELECT * FROM districts WHERE regency_code = ? ORDER BY name ASC`,
-          args: [regencyCode],
-        })
-      : await this.client.execute(`SELECT * FROM districts ORDER BY name ASC`);
+      ? limit !== undefined
+        ? await this.client.execute({
+            sql: `SELECT * FROM districts WHERE regency_code = ? ORDER BY name ASC LIMIT ? OFFSET ?`,
+            args: [regencyCode, limit, offset],
+          })
+        : await this.client.execute({
+            sql: `SELECT * FROM districts WHERE regency_code = ? ORDER BY name ASC`,
+            args: [regencyCode],
+          })
+      : await this.client.execute({
+          sql: `SELECT * FROM districts ORDER BY name ASC LIMIT ? OFFSET ?`,
+          args: [limit ?? 100, offset],
+        });
     return rs.rows.map((r) => mapDistrictRow(r as Record<string, unknown>));
   }
 
@@ -1614,7 +1677,7 @@ export class TursoRepository implements Repository {
     });
 
     const insertedId = rs.lastInsertRowid ? Number(rs.lastInsertRowid) : undefined;
-    if (insertedId && insertedId % 50 === 0) {
+    if (insertedId && insertedId % 200 === 0) {
       void this.pruneExpiredData().catch(() => undefined);
     }
 
@@ -1663,7 +1726,11 @@ export class TursoRepository implements Repository {
           args: [cutoffIso],
         },
         {
-          sql: `DELETE FROM request_logs WHERE id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT ?)`,
+          sql: `DELETE FROM request_logs
+                WHERE id <= COALESCE(
+                  (SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET ?),
+                  -1
+                )`,
           args: [cfg.logMaxRows],
         },
         {
@@ -1714,11 +1781,30 @@ export class TursoRepository implements Repository {
 
   async getOverviewStats(): Promise<OverviewStats> {
     await this.ensureInitialized();
-    const [logs, l2Count] = await Promise.all([
-      this.listRequestLogs({ limit: 500 }),
+    const [aggRs, l2Count] = await Promise.all([
+      this.client.execute(`
+        SELECT
+          COUNT(*) AS total_requests,
+          COALESCE(SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
+          COALESCE(SUM(CASE WHEN cached = 1 AND (cache_layer IS NULL OR cache_layer != 'l2') THEN 1 ELSE 0 END), 0) AS l1_hits,
+          COALESCE(SUM(CASE WHEN cached = 1 AND cache_layer = 'l2' THEN 1 ELSE 0 END), 0) AS l2_hits,
+          COALESCE(AVG(latency_ms), 0) AS avg_latency_ms,
+          COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) AS error_count,
+          COALESCE(SUM(CASE WHEN status_code < 400 AND json_valid(fallback_chain_json) AND EXISTS (
+            SELECT 1 FROM json_each(fallback_chain_json) WHERE json_extract(value, '$.status') = 'error'
+          ) THEN 1 ELSE 0 END), 0) AS failover_count
+        FROM (
+          SELECT cached, cache_layer, latency_ms, status_code, fallback_chain_json
+          FROM request_logs
+          ORDER BY id DESC
+          LIMIT 500
+        )
+      `),
       this.countL2RateCache(),
     ]);
-    const total = logs.length;
+
+    const row = aggRs.rows[0] as Record<string, unknown> | undefined;
+    const total = Number(row?.total_requests ?? 0);
     if (total === 0) {
       return {
         total_requests: 0,
@@ -1733,28 +1819,12 @@ export class TursoRepository implements Repository {
       };
     }
 
-    let cacheHits = 0;
-    let l1Hits = 0;
-    let l2Hits = 0;
-    let totalLatency = 0;
-    let failovers = 0;
-    let errors = 0;
-
-    for (const l of logs) {
-      if (l.cached) {
-        cacheHits += 1;
-        if (l.cache_layer === "l2") l2Hits += 1;
-        else l1Hits += 1;
-      }
-      totalLatency += l.latency_ms;
-      if (l.status_code >= 400) errors += 1;
-      if (
-        l.fallback_chain.some((a) => a.status === "error") &&
-        l.status_code < 400
-      ) {
-        failovers += 1;
-      }
-    }
+    const cacheHits = Number(row?.cache_hits ?? 0);
+    const l1Hits = Number(row?.l1_hits ?? 0);
+    const l2Hits = Number(row?.l2_hits ?? 0);
+    const avgLatency = Math.round(Number(row?.avg_latency_ms ?? 0));
+    const failovers = Number(row?.failover_count ?? 0);
+    const errors = Number(row?.error_count ?? 0);
 
     return {
       total_requests: total,
@@ -1762,7 +1832,7 @@ export class TursoRepository implements Repository {
       l1_hits: l1Hits,
       l2_hits: l2Hits,
       cache_hit_rate: Number(((cacheHits / total) * 100).toFixed(1)),
-      avg_latency_ms: Math.round(totalLatency / total),
+      avg_latency_ms: avgLatency,
       failover_count: failovers,
       error_count: errors,
       l2_entries_count: l2Count,
