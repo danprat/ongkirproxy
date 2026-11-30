@@ -154,7 +154,7 @@ export const AI_TOOL_DEFINITIONS = [
             type: "array",
             items: { type: "string" },
             description:
-              "Optional courier filter e.g. ['jne','sicepat','jnt']. Omit to get all available couriers.",
+              "Optional courier filter. Use ['jne'] for JNE only. Omit to get all available couriers.",
           },
           service_types: {
             type: "array",
