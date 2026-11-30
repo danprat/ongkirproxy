@@ -86,7 +86,7 @@ export function QuickstartCodeTabs({
     origin: { district_code: "330211" },
     destination: { district_code: "317407" },
     weight_grams: 1200,
-    couriers: ["jne", "sicepat", "jnt"],
+    couriers: ["jne"],
   }),
 });
 
